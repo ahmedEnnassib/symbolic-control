@@ -138,20 +138,20 @@ $$
 satisfying:
 
 - **Nonemptiness:**
-  $$
+$$
   \forall \xi\in\{1,\ldots,m\},\qquad \mathbb X_\xi\neq\varnothing.
-  $$
+$$
 
 - **Coverage:**
-  $$
+$$
   \bigcup_{\xi=1}^{m}\mathbb X_\xi=\mathbb X.
-  $$
+$$
 
 - **Disjointness:**
-  $$
+$$
   \forall \xi\neq\xi',\qquad
   \mathbb X_\xi\cap\mathbb X_{\xi'}=\varnothing.
-  $$
+$$
 
 Consequently, every state in $\mathbb X$ belongs to exactly one cell. Cell-boundary ownership must be explicitly specified and applied consistently.
 
