@@ -121,7 +121,7 @@ Computed transitions *may* be cached and reused. Caching is optional and must pr
 
 **Acceptance criteria, when implemented:**
 
-- The technique’s assumptions, scope, and compatibility with the competition rules are documented, including any relevant clarification from the professor.
+
 - The original dynamics, constraints, specification, and prescribed discretization are preserved.
 - The resulting controller satisfies the applicable correctness requirements.
 - Any limitation concerning completeness or maximality is explicitly reported. A method producing only a certified subset is not presented as satisfying a requirement for the maximal winning domain.
