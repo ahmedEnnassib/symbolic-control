@@ -1,7 +1,7 @@
-PWD /home/therealzaini/Desktop/CT project/OG/Project/report
+PWD /home/therealzaini/Desktop/CT project/symbolic-control/report/src
 INPUT /usr/share/texmf-dist/web2c/texmf.cnf
 INPUT /var/lib/texmf/web2c/pdftex/pdflatex.fmt
-INPUT /home/therealzaini/Desktop/CT project/OG/Project/report/report.tex
+INPUT /home/therealzaini/Desktop/CT project/symbolic-control/report/src/report.tex
 OUTPUT report.log
 INPUT /usr/share/texmf-dist/tex/latex/extsizes/extarticle.cls
 INPUT /usr/share/texmf-dist/tex/latex/extsizes/extarticle.cls

@@ -482,11 +482,11 @@ can be expressed using continuous states as:
 \begin{equation}
     \label{eq:continuous_controller}
     \forall t\in\mathbb{N},\quad \begin{cases}
-    \psi(t) = h_1\left(\psi(t-1), q(x(t))\right),\\
-    u(t) = p\left(h_2\left(\psi(t), q(x(t))\right)\right)
+    \psi(t) = h_1\left(\psi(t-1), q(\mathbold{x}(t))\right),\\
+    u(t) = p\left(h_2\left(\psi(t), q(\mathbold{x}(t))\right)\right)
     \end{cases}.
 \end{equation}
-In the particular case where the controller is static, this expression reduces to $u = p\circ h \circ q \circ x$.
+In the particular case where the controller is static, this expression reduces to $u = p\circ h \circ q \circ \mathbold{x}$.
 
 What guarantees the ``faithfulness'' of this controller to the original, continuous system is the fact that 
 the trajectories induced by the concrete controller \cref{eq:continuous_controller}, when viewed through the abstraction interface, 
