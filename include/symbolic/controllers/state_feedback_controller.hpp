@@ -44,7 +44,12 @@ namespace symbolic {
  * @par Validation
  * Before evaluation, validate that:
  * - command_output.size() equals commands.dimension();
- * - policy.command_count() equals commands.command_count().
+ * - policy.command_count() equals commands.command_count();
+ * - policy.ordinary_state_count() equals quantizer.grid().cell_count().
+ *
+ * Count mismatches return incompatible_configuration. Buffer-size
+ * mismatches return dimension_mismatch. Matching counts do not replace
+ * the semantic preconditions above.
  *
  * Observation and workspace validation is delegated to the quantizer.
  * A command returned by the policy must be within the command set.

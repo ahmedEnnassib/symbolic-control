@@ -5,19 +5,15 @@
 
 #pragma once
 
-#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <vector>
 
-#include <symbolic/abstraction/box_successors.hpp>
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
-#include <symbolic/reachability/enclosure.hpp>
 #include <symbolic/specifications/automaton.hpp>
 #include <symbolic/specifications/labeling.hpp>
-#include <symbolic/transitions/on_demand.hpp>
+#include <symbolic/transitions/successor_provider.hpp>
 #include <symbolic/transitions/product_state.hpp>
 
 namespace symbolic {
@@ -38,6 +34,11 @@ namespace symbolic {
  *
  * Product outside_state is absorbing for every valid command.
  *
+ * Physical enumeration is delegated to the supplied SuccessorProvider.
+ * For on-demand box transitions, supply BoxSuccessorCursor<E>.
+ * This adapter owns no grid ranges, coordinates, or successor list.
+ * An empty ordinary physical successor set remains empty.
+ *
  * @note Borrowed dependencies must outlive this provider and its
  *       workspaces and remain unchanged while used.
  * @note This provider does not filter successors by winning-domain
@@ -46,14 +47,12 @@ namespace symbolic {
  *       transition rows. Task termination belongs to synthesis/runtime.
  */
 template<
-    BoxEnclosureProvider EnclosureProvider,
+    SuccessorProvider PhysicalProvider,
     CellLabeler Labeler,
     DeterministicTaskAutomaton Automaton>
-    requires std::move_constructible<
-        typename EnclosureProvider::Workspace>
 class ProductTransitionProvider {
 public:
-    using PhysicalTransitions = OnDemandTransitions<EnclosureProvider>;
+    using PhysicalTransitions = PhysicalProvider;
     using PhysicalSet = typename Labeler::Set;
 
     /**
@@ -89,18 +88,12 @@ public:
         typename PhysicalTransitions::Workspace physical_workspace_;
         typename Labeler::Workspace labeling_workspace_;
 
-        // Owned copy of the compact physical successor ranges.
-        std::vector<AxisSuccessors> axes_;
-
-        // Current physical successor coordinates and active intervals.
-        std::vector<CellIndex> coordinates_;
-        std::vector<std::uint8_t> interval_indices_;
-
         AutomatonStateId source_memory_{0};
 
         bool query_valid_ = false;
+        // True only for a query whose source is product outside_state.
         bool outside_pending_ = false;
-        bool ordinary_pending_ = false;
+        bool exhausted_ = false;
     };
 
     /**
@@ -113,7 +106,9 @@ public:
      * @return A configured provider or an Error.
      *
      * Checks:
-     * - Physical, labeler, and reference-set state counts agree.
+     * - physical.ordinary_state_count(), labeler, and reference-set
+     *   state counts agree.
+     * - physical.command_count() is positive.
      * - labeler is compatible with physical_universe.
      * - Labeler and automaton alphabet sizes agree and are positive.
      * - Automaton state count is valid.
@@ -169,10 +164,10 @@ public:
     }
 
     /**
-     * @brief Allocates dependency workspaces and traversal buffers.
+     * @brief Creates the physical-provider and labeling workspaces.
      *
-     * Compact traversal storage is proportional to grid dimension,
-     * in addition to the dependency workspace requirements.
+     * Additional product cursor storage is constant-sized.
+     * Allocation and storage costs otherwise belong to the dependencies.
      *
      * @note Does not allocate a buffer per product successor.
      * @note Dependency errors are propagated.
@@ -192,17 +187,21 @@ public:
      *
      * For ordinary sources:
      * - Decode the physical state and post-label automaton memory.
-     * - Obtain physical successors.
-     * - Copy their compact ranges into workspace-owned storage.
-     * - Initialize traversal.
+     * - Save the decoded memory for the entire query.
+     * - Call physical.start(physical_state, command, physical_workspace).
      *
-     * For outside_state, initialize a traversal yielding only zero.
+     * For outside_state, initialize a traversal yielding only zero,
+     * without calling the physical provider or labeler.
+     *
+     * Every start attempt invalidates the previous query first, once
+     * workspace ownership is verified. A successful start resets pending
+     * and exhausted flags. Restarting a partial traversal is supported.
      *
      * @note Does not consume the source label again.
      * @note Success does not guarantee that every later label query
      *       will succeed; next() may still report an error.
      * @note On failure, the cursor is invalid and must be restarted.
-     * @note Provider-owned traversal buffers do not grow during queries.
+     * @note This adapter allocates no additional storage during queries.
      *       Dependency allocation guarantees apply separately.
      */
     [[nodiscard]]
@@ -217,14 +216,20 @@ public:
      * @return An engaged optional containing a successor, an empty
      *         optional at successful exhaustion, or an Error.
      *
-     * Traversal order:
-     * - Yield outside_state first when present.
-     * - Then traverse ordinary physical successors in increasing
-     *   physical identifier order.
+     * Ordinary-source traversal delegates to physical.next() and preserves
+     * the physical provider's deterministic order; no sorting is performed.
+     * Physical outside_state maps directly to product outside_state.
+     * Physical exhaustion marks this cursor exhausted.
+     * An outside-source query yields zero once and then exhausts.
+     *
+     * Validate each physical successor against physical_state_count()
+     * before labeling or encoding; out-of-range successful results are
+     * internal_invariant_violation errors.
      *
      * For each ordinary successor:
      * - Obtain its certified uniform label.
-     * - Apply the DFA transition to the source automaton memory.
+     * - Apply the DFA transition to the fixed source automaton memory.
+     *   Do not advance that memory between alternative successors.
      * - Encode and return the resulting product pair.
      *
      * Each successor is returned once. Product identifiers need not
@@ -233,7 +238,7 @@ public:
      * Label failures:
      * - NonuniformCellLabel produces unsupported_configuration.
      * - UnresolvedCellLabel produces numerical_failure.
-     * - Invalid successful label data produces
+     * - Invalid successful label or automaton-state data produces
      *   internal_invariant_violation.
      * - Dependency errors are propagated.
      *

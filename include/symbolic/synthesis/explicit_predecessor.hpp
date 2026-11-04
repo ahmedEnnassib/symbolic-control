@@ -1,62 +1,64 @@
 /**
  * @file explicit_predecessor.hpp
- * @brief Controllable predecessor using explicit state-command queries.
+ * @brief Explicit predecessor computation over a successor provider.
  */
 
 #pragma once
 
-#include <concepts>
 #include <cstdint>
 #include <functional>
-#include <vector>
 
+#include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
-#include <symbolic/discretization/uniform_grid.hpp>
-#include <symbolic/reachability/enclosure.hpp>
 #include <symbolic/sets/packed_state_set.hpp>
 #include <symbolic/synthesis/command_witness.hpp>
 #include <symbolic/synthesis/predecessor.hpp>
-#include <symbolic/transitions/on_demand.hpp>
+#include <symbolic/transitions/successor_provider.hpp>
 
 namespace symbolic {
 
 /**
- * @brief Computes predecessors using on-demand symbolic transitions.
+ * @brief Computes predecessors and command witnesses by successor traversal.
  *
- * For target A and candidates C, computes exactly:
+ * @tparam Transitions A provider satisfying SuccessorProvider.
+ *
+ * Uses PackedStateSet for target, candidate, and output sets.
+ * Successor geometry and storage remain the transition provider's
+ * responsibility.
+ *
+ * For target A and candidates C:
+ *
+ *     compute(A, C, output, workspace)
+ *
+ * computes exactly:
  *
  *     output = C intersection Pre(A).
  *
- * A candidate state is included when at least one command has a
- * nonempty successor set entirely contained in A.
- *
- * Uses PackedStateSet for state sets and OnDemandTransitions for
- * transition queries.
+ * A command is winning only when its successor set is nonempty
+ * and every successor belongs to A.
  *
  * @note Borrows transitions and a universe reference set.
- *       Both must outlive this provider and must not be moved
- *       while borrowed.
- * @note Reference-set membership is ignored; only its universe
- *       identity and state count are used.
- * @note This provider does not cache transitions or produce a policy.
+ *       Both must outlive this provider and remain at stable addresses.
+ * @note Reference-set membership is ignored; its universe identity
+ *       and state count establish set compatibility.
+ * @note The reference universe must describe the transition provider's
+ *       actual state encoding, including product encoding where used.
+ * @note Does not cache target-dependent answers.
  */
-template<BoxEnclosureProvider EnclosureProvider>
-    requires std::move_constructible<
-        typename EnclosureProvider::Workspace>
+template<SuccessorProvider Transitions>
 class ExplicitPredecessor {
 public:
     using Set = PackedStateSet;
-    using Transitions = OnDemandTransitions<EnclosureProvider>;
 
     /**
-     * @brief Reusable transition and successor-traversal storage.
+     * @brief Reusable storage for transition queries.
      *
-     * Compatible with providers borrowing the same transition
-     * provider instance.
+     * Compatible with predecessor instances borrowing the same
+     * unchanged transition-provider instance.
      *
-     * No target-dependent answers are retained between calls.
-     *
-     * @note Each concurrent computation needs separate workspace.
+     * @note Each concurrent computation requires separate workspace.
+     * @note No target or candidate membership is retained here.
+     * @note Moved-from workspaces may only be destroyed.
      */
     class Workspace {
     public:
@@ -69,43 +71,33 @@ public:
     private:
         friend class ExplicitPredecessor;
 
-        /**
-         * @brief Initializes transition identity and nested workspace.
-         *
-         * make_workspace() allocates the traversal buffers.
-         */
         Workspace(
             const Transitions* transitions,
             typename Transitions::Workspace transition_workspace);
 
         const Transitions* transitions_;
         typename Transitions::Workspace transition_workspace_;
-
-        // Current zero-based coordinate on each grid axis.
-        std::vector<CellIndex> coordinates_;
-
-        // Active interval (zero or one) on each grid axis.
-        std::vector<std::uint8_t> interval_indices_;
     };
 
     /**
      * @brief Binds transitions to a packed state-set universe.
      *
-     * @param transitions Fixed on-demand transition provider.
+     * @param transitions Fixed symbolic transition provider.
      * @param universe_reference Set identifying the state universe.
-     * @return Configured provider or an Error.
+     * @return A configured provider or an Error.
      *
-     * Checks that the reference set's ordinary state count equals
-     * transitions.cell_count().
+     * Checks that ordinary state counts agree and command_count()
+     * is positive.
      *
-     * @pre The reference set's state interpretation matches the
-     *      transition provider's grid encoding.
-     * @pre Dependencies have not been moved from.
+     * Reports:
+     * - ErrorCode::dimension_mismatch for differing state counts.
+     * - ErrorCode::invalid_argument for zero available commands.
      *
-     * @note Matching counts cannot verify semantic compatibility;
-     *       associating the correct universe is the caller's obligation.
-     * @note Does not copy the reference set's membership storage.
-     * @note Reports ErrorCode::dimension_mismatch for differing counts.
+     * @pre State interpretations and encodings agree.
+     * @pre Neither dependency has been moved from.
+     *
+     * @note Matching counts cannot establish semantic compatibility.
+     * @note Does not copy membership storage.
      */
     [[nodiscard]]
     static Result<ExplicitPredecessor> create(
@@ -115,68 +107,81 @@ public:
     ExplicitPredecessor(const ExplicitPredecessor&) = default;
     ExplicitPredecessor(ExplicitPredecessor&&) noexcept = default;
 
-    ExplicitPredecessor& operator=(
-        const ExplicitPredecessor&) = delete;
-
-    ExplicitPredecessor& operator=(
-        ExplicitPredecessor&&) = delete;
+    ExplicitPredecessor& operator=(const ExplicitPredecessor&) = delete;
+    ExplicitPredecessor& operator=(ExplicitPredecessor&&) = delete;
 
     /** @brief Returns the maximum ordinary state identifier. */
     [[nodiscard]]
     std::uint64_t ordinary_state_count() const noexcept {
-        return transitions_->cell_count();
+        return transitions_->ordinary_state_count();
     }
 
-    /** @brief Returns the number of admissible commands. */
+    /** @brief Returns the number of available commands. */
     [[nodiscard]]
     std::uint64_t command_count() const noexcept {
         return transitions_->command_count();
     }
 
-    /** @brief Tests compatibility with the bound state-set universe. */
+    /** @brief Tests compatibility with the bound state universe. */
     [[nodiscard]]
     bool compatible_with(const Set& set) const noexcept {
         return universe_reference_->compatible_with(set);
     }
 
-    /**
-     * @brief Creates an empty set in the bound universe.
-     *
-     * @note Allocates membership storage.
-     */
+    /** @brief Allocates an empty set in the bound universe. */
     [[nodiscard]]
     Result<Set> make_empty_set() const {
         return universe_reference_->make_empty();
     }
 
     /**
-     * @brief Allocates storage for repeated predecessor computations.
+     * @brief Creates reusable transition-query storage.
      *
-     * Creates the transition workspace and grid-dimension-sized
-     * traversal buffers.
-     *
-     * Dependency errors are propagated. Allocation failures are
-     * reported as ErrorCode::resource_exhausted where possible.
-     *
-     * @note Error construction may itself allocate and throw.
+     * Dependency errors are propagated.
+     * No successor list or additional coordinate buffers are allocated
+     * by the predecessor itself.
      */
     [[nodiscard]]
     Result<Workspace> make_workspace() const;
 
     /**
-     * @brief Finds a command whose nonempty successor set lies in target.
+     * @brief Finds a command whose successors all belong to target.
      *
-     * Returns the smallest satisfying CommandId, or an empty witness
-     * only after establishing that no command satisfies the condition.
-     * Unknown transitions and computation failures return Error.
+     * @param state Identifier in [0, ordinary_state_count()].
+     * @param target Required successor set.
+     * @param workspace Compatible reusable storage.
+     * @return The smallest satisfying CommandId, an empty witness if
+     *         no command satisfies the condition, or an Error.
      *
-     * Validates the state identifier, target compatibility, and workspace.
-     * State zero is valid and follows absorbing outside-state semantics.
-     * Inputs are unchanged; workspace contents are unspecified on failure.
-     * Successful queries do not allocate. No views are retained.
+     * For each command in increasing identifier order:
+     * - Start a fresh successor traversal.
+     * - Track whether at least one successor has been observed.
+     * - Reject the command immediately upon finding a successor
+     *   outside target.
+     * - Accept the command only after successful exhaustion of a
+     *   nonempty traversal whose successors all belong to target.
      *
-     * @note Does not interpret target membership as task completion.
-     * @note Uses the same fixed relation as compute().
+     * Successful immediate exhaustion rejects the command:
+     * empty successor sets are not winning.
+     *
+     * A counterexample permits early termination of that command's
+     * traversal. The next command starts a fresh query.
+     *
+     * Reports:
+     * - ErrorCode::invalid_identifier for an invalid source state.
+     * - ErrorCode::incompatible_configuration for incompatible target
+     *   or workspace.
+     * - ErrorCode::internal_invariant_violation if the provider yields
+     *   an out-of-range successor.
+     *
+     * Encountered transition and membership-query errors are propagated,
+     * never converted into an empty witness.
+     *
+     * @note State zero is a valid query and follows absorbing semantics.
+     * @note Target membership of the source does not imply termination.
+     * @note Workspace may contain an exhausted or partial traversal
+     *       afterward; each subsequent command query starts afresh.
+     * @note Adds no allocation beyond dependency operations and errors.
      */
     [[nodiscard]]
     Result<CommandWitness> find(
@@ -187,61 +192,42 @@ public:
     /**
      * @brief Computes candidates intersection Pre(target).
      *
-     * @param target Set that every successor must belong to.
-     * @param candidates States to examine for winning commands.
-     * @param output Destination for the complete result.
+     * @param target Set every successor must belong to.
+     * @param candidates Source states to examine.
+     * @param output Destination for the complete predecessor result.
      * @param workspace Compatible reusable storage.
      * @return Success or an Error.
      *
-     * Algorithm:
-     * - Visit only states represented by set bits in candidates.
-     * - For each candidate, examine commands until a winning one
-     *   is found or every command has been rejected.
-     * - A command wins only if its successor set is nonempty and
-     *   every successor belongs to target.
-     * - Include a candidate exactly when a winning command exists.
+     * Validates before modifying output:
+     * - All sets are compatible with this provider.
+     * - output is distinct from target and candidates.
+     * - Workspace is compatible.
      *
-     * Successor inspection:
-     * - Check outside_state membership when it is a successor.
-     * - Traverse compact ordinary successor ranges without
-     *   materializing a list of StateIds.
-     * - Stop inspecting a command upon finding a successor
-     *   outside target.
-     * - Consume borrowed successor views before reusing the
-     *   transition workspace.
+     * Then:
+     * - Clear output.
+     * - Traverse candidate set bits, skipping zero words.
+     * - Find a command witness for each candidate.
+     * - Insert the candidate exactly when a witness exists.
      *
-     * Output and validation:
-     * - All sets must be compatible with this provider.
-     * - output must be distinct from target and candidates.
-     * - target and candidates may be the same object.
-     * - Validate compatibility, aliasing, and workspace before
-     *   clearing or modifying output.
-     * - On success, output contains the exact complete result.
-     * - No allocation occurs on success.
+     * target and candidates may be the same object.
+     * Candidate membership restricts source states only.
      *
-     * Failure:
+     * Failure behavior:
      * - Validation failure leaves output unchanged.
-     * - Failure after computation begins may leave partial output.
-     * - Partial output must not be consumed as a completed result.
-     * - Unknown transitions or computation errors must never be
-     *   silently treated as losing commands.
+     * - Later failure may leave partial output, which must not be
+     *   consumed as a completed predecessor result.
+     * - Encountered errors are propagated with relevant context.
      *
-     * Reported errors include:
-     * - ErrorCode::incompatible_configuration for incompatible
-     *   sets or workspace.
-     * - ErrorCode::invalid_argument for prohibited output aliasing.
-     * - ErrorCode::internal_invariant_violation for malformed
-     *   transition results.
+     * Reports ErrorCode::invalid_argument for prohibited output aliasing
+     * and ErrorCode::incompatible_configuration for incompatible sets
+     * or workspace.
      *
-     * Errors from transition queries and set operations are propagated.
-     *
-     * @note Candidate membership restricts source states only;
-     *       every successor is checked against target.
-     * @note State zero follows the absorbing transition semantics.
-     * @note Inputs are not modified or retained by this operation.
-     * @note Concurrent calls require independent output/workspace
-     *       storage, stable input sets, and thread-safe dependencies.
-     * @note Error construction may allocate and throw.
+     * @note Calls may share an internal validated witness-search helper
+     *       to avoid repeating fixed checks for each candidate.
+     * @note Identifier iteration must avoid overflow at maximum values.
+     * @note Concurrent calls require independent output/workspace storage,
+     *       stable inputs, and thread-safe transition dependencies.
+     * @note Adds no allocation beyond dependency operations and errors.
      */
     [[nodiscard]]
     Result<void> compute(

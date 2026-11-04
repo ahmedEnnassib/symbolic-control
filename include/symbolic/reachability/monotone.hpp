@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <utility>
 #include <vector>
@@ -55,6 +56,7 @@ struct AssumeComponentwiseMonotone {
  * @note Output is not clipped or periodically normalized.
  */
 template<CertifiedDynamicsEvaluator Evaluator>
+    requires std::move_constructible<typename Evaluator::Workspace>
 class MonotoneEnclosure {
 public:
     /**
