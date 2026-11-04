@@ -14,6 +14,7 @@
 #include <symbolic/discretization/uniform_grid.hpp>
 #include <symbolic/reachability/enclosure.hpp>
 #include <symbolic/sets/packed_state_set.hpp>
+#include <symbolic/synthesis/command_witness.hpp>
 #include <symbolic/synthesis/predecessor.hpp>
 #include <symbolic/transitions/on_demand.hpp>
 
@@ -161,6 +162,27 @@ public:
      */
     [[nodiscard]]
     Result<Workspace> make_workspace() const;
+
+    /**
+     * @brief Finds a command whose nonempty successor set lies in target.
+     *
+     * Returns the smallest satisfying CommandId, or an empty witness
+     * only after establishing that no command satisfies the condition.
+     * Unknown transitions and computation failures return Error.
+     *
+     * Validates the state identifier, target compatibility, and workspace.
+     * State zero is valid and follows absorbing outside-state semantics.
+     * Inputs are unchanged; workspace contents are unspecified on failure.
+     * Successful queries do not allocate. No views are retained.
+     *
+     * @note Does not interpret target membership as task completion.
+     * @note Uses the same fixed relation as compute().
+     */
+    [[nodiscard]]
+    Result<CommandWitness> find(
+        StateId state,
+        const Set& target,
+        Workspace& workspace) const;
 
     /**
      * @brief Computes candidates intersection Pre(target).

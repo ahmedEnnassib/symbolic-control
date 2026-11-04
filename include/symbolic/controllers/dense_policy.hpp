@@ -16,6 +16,8 @@
 
 namespace symbolic {
 
+class DensePolicyBuilder;
+
 /**
  * @brief Dense deterministic policy over a packed winning domain.
  *
@@ -34,9 +36,6 @@ namespace symbolic {
  * @note Concurrent queries are supported.
  * @note Moved-from instances may only be destroyed.
  */
-
-class DensePolicyBuilder;
-
 
 class DensePolicy {
 public:
@@ -163,6 +162,8 @@ public:
     Result<PolicyDecision> query(StateId state) const;
 
 private:
+    friend class DensePolicyBuilder;
+
     /**
      * @brief Takes ownership of structurally validated storage.
      */
