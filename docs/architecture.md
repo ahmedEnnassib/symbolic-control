@@ -217,3 +217,67 @@ Applications are the composition point where independently implemented modules a
 
 ## 3. Shared types and API conventions
 
+### 3.1 Modules
+
+| Module | What it does |
+|---|---|
+| `core` | Shared identifiers, numeric views, errors, and results. |
+| `discretization` | Encodes grid cells, quantizes states, and decodes commands. |
+| `models` | Defines ordinary and certified dynamics-evaluation interfaces. |
+| `reachability` | Computes conservative one-step reachable-set enclosures. |
+| `abstraction` | Maps reachable-set enclosures to symbolic successor ranges. |
+| `transitions` | Enumerates physical and automaton-product successors. |
+| `sets` | Represents symbolic state sets and their operations. |
+| `specifications` | Defines regions, labels, automata, and specification sets. |
+| `synthesis` | Computes winning domains and constructs policies. |
+| `controllers` | Stores policies and evaluates them on concrete observations. |
+
+### 3.2 Header responsibilities
+
+Each file is located under `include/symbolic/<module>/`.
+
+| File | Module | What it does | Notes |
+|---|---|---|---|
+| `ids.hpp` | `core` | Defines state, command, and automaton identifiers. | State `0` denotes outside. |
+| `views.hpp` | `core` | Defines numeric types and vector views. | Non-owning spans. |
+| `error.hpp` | `core` | Defines error codes and diagnostics. | |
+| `result.hpp` | `core` | Represents success or failure. | |
+| `box.hpp` | `discretization` | Provides axis-aligned box views. | Non-owning bounds. |
+| `uniform_grid.hpp` | `discretization` | Defines grid metadata, cell encoding, and bounds. | No per-cell storage. |
+| `quantizer.hpp` | `discretization` | Maps concrete states to cell identifiers. | Periodicity and boundary ownership. |
+| `command_set.hpp` | `discretization` | Stores Cartesian command axes and decodes identifiers. | Commands start at `1`. |
+| `dynamics.hpp` | `models` | Defines the dynamics-evaluation concept. | Ordinary numerical evaluation. |
+| `certified_dynamics.hpp` | `models` | Defines certified point-evaluation requirements. | Returns enclosing bounds. |
+| `enclosure.hpp` | `reachability` | Defines the box-enclosure provider concept. | |
+| `monotone.hpp` | `reachability` | Encloses images using monotone corner evaluations. | User-declared monotonicity. |
+| `derivative_bounds.hpp` | `reachability` | Defines absolute Jacobian-bound views and providers. | User-supplied valid bounds. |
+| `bounded_derivative.hpp` | `reachability` | Encloses images using centers and derivative bounds. | Conservative arithmetic required. |
+| `box_successors.hpp` | `abstraction` | Maps enclosures to compact cell-index ranges. | Includes possible exits. |
+| `successor_provider.hpp` | `transitions` | Defines the successor-cursor concept. | `start()` / `next()`. |
+| `on_demand.hpp` | `transitions` | Computes compact successors when requested. | No full transition table. |
+| `box_successor_cursor.hpp` | `transitions` | Enumerates compact physical successors. | Implements `SuccessorProvider`. |
+| `product_state.hpp` | `transitions` | Encodes and decodes physical/automaton pairs. | Outside pairs collapse to `0`. |
+| `product_provider.hpp` | `transitions` | Adds label-driven DFA updates to physical successors. | Wraps `SuccessorProvider`. |
+| `product_initialization.hpp` | `transitions` | Constructs the initial product state. | Consumes the initial label once. |
+| `explicit_predecessor.hpp` | `transitions` | Forwards to the synthesis header. | Compatibility include only. |
+| `state_set.hpp` | `sets` | Defines exact state-set operations. | Representation-independent concept. |
+| `packed_state_set.hpp` | `sets` | Stores membership in packed integer words. | Tracks universe compatibility. |
+| `state_region.hpp` | `specifications` | Defines whole-cell region classification. | Contained, not contained, unresolved. |
+| `region_set.hpp` | `specifications` | Builds sets from region classifications. | Exact or certified-subset mode. |
+| `labeling.hpp` | `specifications` | Defines certified whole-cell labeling. | Reports nonuniformity or uncertainty. |
+| `automaton.hpp` | `specifications` | Defines the task-automaton concept and dense DFA. | Finite, terminating tasks. |
+| `product_specification.hpp` | `specifications` | Builds product admissibility and accepting targets. | |
+| `predecessor.hpp` | `synthesis` | Defines the predecessor-computation concept. | Nonempty successors, all in target. |
+| `command_witness.hpp` | `synthesis` | Defines winning-command lookup. | |
+| `explicit_predecessor.hpp` | `synthesis` | Computes predecessors by successor traversal. | Canonical generic implementation. |
+| `safety.hpp` | `synthesis` | Computes the safety winning domain. | Greatest fixed point. |
+| `reachability.hpp` | `synthesis` | Computes the reachability winning domain. | Least fixed point. |
+| `safety_controller.hpp` | `synthesis` | Constructs a safety policy. | Preserves the winning domain. |
+| `reachability_controller.hpp` | `synthesis` | Constructs a reachability policy. | Commands decrease discovery rank. |
+| `initial_domain.hpp` | `synthesis` | Extracts winning physical initial states. | Uses initialized DFA memory. |
+| `policy.hpp` | `controllers` | Defines policy queries and decisions. | Command, target reached, or outside winning domain. |
+| `dense_policy.hpp` | `controllers` | Stores a dense state-to-decision policy. | |
+| `policy_builder.hpp` | `controllers` | Defines incremental policy construction. | |
+| `dense_policy_builder.hpp` | `controllers` | Builds and finalizes dense policies. | Transfers owned storage. |
+| `state_feedback_controller.hpp` | `controllers` | Quantizes, queries a policy, and decodes a command. | Safety and reachability execution. |
+| `automaton_controller.hpp` | `controllers` | Executes product policies with DFA memory. | Memory updates commit on successful progress. |
