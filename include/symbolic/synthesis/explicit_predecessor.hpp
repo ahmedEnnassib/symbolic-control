@@ -6,7 +6,6 @@
 #pragma once
 
 #include <concepts>
-#include <concepts>
 #include <cstdint>
 #include <functional>
 
@@ -236,8 +235,6 @@ public:
         const Set& target,
         const Set& candidates,
         Set& output,
-        Workspace& workspace) const;
-
         Workspace& workspace) const;
 
     /**

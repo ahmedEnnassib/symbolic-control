@@ -26,13 +26,24 @@ APPS := $(patsubst apps/%/main.cpp,%,$(wildcard apps/*/main.cpp))
 EXECUTABLES := $(addprefix $(BIN_DIR)/,$(APPS))
 APP_OBJECTS :=
 
-.PHONY: all library apps clean
+CHECK_SOURCES := $(wildcard work/*_check.cpp)
+CHECK_OBJECTS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(CHECK_SOURCES))
+CHECK_EXECUTABLES := $(patsubst work/%.cpp,$(BIN_DIR)/checks/%,$(CHECK_SOURCES))
+
+.PHONY: all library apps check clean
 
 all: library apps
 
 library: $(LIBRARY)
 
 apps: $(EXECUTABLES)
+
+check: $(CHECK_EXECUTABLES)
+	@test -n "$^" || { printf '%s\n' 'No check programs found' >&2; exit 1; }
+	@set -e; for check in $^; do \
+		printf 'Running %s\n' "$$check"; \
+		"$$check"; \
+	done
 
 $(LIBRARY): $(LIB_OBJECTS)
 	mkdir -p $(@D)
@@ -53,7 +64,11 @@ endef
 
 $(foreach app,$(APPS),$(eval $(call APP_RULE,$(app))))
 
--include $(LIB_OBJECTS:.o=.d) $(APP_OBJECTS:.o=.d)
+$(CHECK_EXECUTABLES): $(BIN_DIR)/checks/%: $(OBJ_DIR)/work/%.o $(LIBRARY)
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+-include $(LIB_OBJECTS:.o=.d) $(APP_OBJECTS:.o=.d) $(CHECK_OBJECTS:.o=.d)
 
 clean:
 	rm -rf build
