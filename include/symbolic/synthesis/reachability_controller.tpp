@@ -12,25 +12,18 @@
 
 namespace symbolic {
 
+namespace detail {
+
 template<class Provider, class Builder>
-    requires PredecessorProvider<Provider>
-          && CommandWitnessProvider<Provider>
-          && PolicyBuilder<Builder>
-          && std::move_constructible<Builder>
-          && std::same_as<
-                 typename Provider::Set,
-                 typename Builder::Set>
 [[nodiscard]]
-Result<typename Builder::Policy> synthesize_reachability_controller(
+Result<void> validate_reachability_synthesis(
     const Provider& provider,
     const typename Provider::Set& target,
     const typename Provider::Set& admissible,
-    Builder builder)
+    const Builder& builder)
 {
-    using Policy = typename Builder::Policy;
-
     const auto failure = [](ErrorCode code, std::string message) {
-        return Result<Policy>::failure(Error{
+        return Result<void>::failure(Error{
             code,
             "synthesize_reachability_controller",
             std::move(message)
@@ -41,7 +34,7 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
         error.message +=
             " [synthesize_reachability_controller: " + context + "]";
 
-        return Result<Policy>::failure(std::move(error));
+        return Result<void>::failure(std::move(error));
     };
 
     if (!target.compatible_with(admissible)
@@ -105,6 +98,50 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
             ErrorCode::invalid_argument,
             "The policy builder must have no recorded decisions.");
     }
+
+    return Result<void>::success();
+}
+
+} // namespace detail
+
+template<class Provider, class Builder>
+    requires PredecessorProvider<Provider>
+          && CommandWitnessProvider<Provider>
+          && PolicyBuilder<Builder>
+          && std::move_constructible<Builder>
+          && std::same_as<
+                 typename Provider::Set,
+                 typename Builder::Set>
+[[nodiscard]]
+Result<typename Builder::Policy> synthesize_reachability_controller(
+    const Provider& provider,
+    const typename Provider::Set& target,
+    const typename Provider::Set& admissible,
+    Builder builder)
+{
+    using Policy = typename Builder::Policy;
+
+    const auto failure = [](ErrorCode code, std::string message) {
+        return Result<Policy>::failure(Error{
+            code,
+            "synthesize_reachability_controller",
+            std::move(message)
+        });
+    };
+
+    const auto propagate = [](Error error, std::string context) {
+        error.message +=
+            " [synthesize_reachability_controller: " + context + "]";
+
+        return Result<Policy>::failure(std::move(error));
+    };
+
+    auto validated = detail::validate_reachability_synthesis(provider, target, admissible, builder);
+    if (!validated) {
+        return Result<Policy>::failure(std::move(validated).error());
+    }
+    const auto state_count = provider.ordinary_state_count();
+    const auto command_count = provider.command_count();
 
     auto current_result = provider.make_empty_set();
 
@@ -313,3 +350,5 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
 }
 
 } // namespace symbolic
+
+#include <symbolic/synthesis/reachability_worklist.tpp>

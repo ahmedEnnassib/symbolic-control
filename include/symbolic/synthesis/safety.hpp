@@ -14,58 +14,14 @@
 
 namespace symbolic {
 
-/**
- * @brief Computes the maximal symbolic safety winning domain.
- *
- * @tparam Provider A controllable predecessor provider.
- * @param predecessor Provider defining the fixed symbolic relation.
- * @param safe Symbolic safety specification S.
- * @return The completed winning domain, or an Error.
- *
- * Computes:
- *
- *     R_0     = S
- *     R_(k+1) = S intersection Pre(R_k)
- *
- * and terminates when R_(k+1) == R_k.
- *
- * On success, the returned domain R satisfies:
- * - R is a subset of S.
- * - Every state in R admits a command whose nonempty successor
- *   set is entirely contained in R.
- * - R contains every other subset of S with this property.
- *
- * Maximality is relative to the provider's symbolic relation.
- * It does not imply maximality for the original concrete dynamics.
- *
- * Validation:
- * - safe must be compatible with predecessor.
- * - safe must exclude outside_state.
- *
- * Resource behavior:
- * - Creates two compatible working sets and one predecessor workspace.
- * - Reuses them throughout fixed-point iteration.
- * - Backend operations may allocate according to their own contracts.
- * - No state enumeration or concrete set representation is required.
- *
- * @pre The transition relation remains unchanged during computation.
- * @pre The symbolic safety set was constructed soundly from the
- *      concrete specification.
- *
- * @note The input set is not modified.
- * @note An empty winning domain is a successful result.
- * @note Intermediate iterates are not certified invariant domains.
- *       No partial result is returned after an error.
- * @note This operation computes a domain only. Controller extraction
- *       is a separate operation.
- * @note Dependency errors are propagated. Error construction and
- *       dependency operations may throw as documented by their APIs.
- */
-template<PredecessorProvider Provider>
+namespace detail {
+
+template<PredecessorProvider Provider, class ComputePass>
 [[nodiscard]]
-Result<typename Provider::Set> compute_safety_domain(
+Result<typename Provider::Set> compute_safety_fixed_point(
     const Provider& predecessor,
-    const typename Provider::Set& safe)
+    const typename Provider::Set& safe,
+    ComputePass compute_pass)
 {
     using Set = typename Provider::Set;
 
@@ -123,13 +79,8 @@ Result<typename Provider::Set> compute_safety_domain(
     Set* next = &second;
 
     for (;;) {
-        // compute(target, candidates, output, workspace)
-        // gives S intersection Pre(R_k).
-        auto computed = predecessor.compute(
-            *current,
-            safe,
-            *next,
-            workspace);
+        // The iterates decrease, so eliminated candidates cannot return.
+        auto computed = compute_pass(*current, *next, workspace);
 
         if (!computed) {
             return Result<Set>::failure(
@@ -149,6 +100,68 @@ Result<typename Provider::Set> compute_safety_domain(
         // Swap buffer roles without assigning or copying their contents.
         std::swap(current, next);
     }
+}
+
+} // namespace detail
+
+/**
+ * @brief Computes the maximal symbolic safety winning domain.
+ *
+ * @tparam Provider A controllable predecessor provider.
+ * @param predecessor Provider defining the fixed symbolic relation.
+ * @param safe Symbolic safety specification S.
+ * @return The completed winning domain, or an Error.
+ *
+ * Computes:
+ *
+ *     R_0     = S
+ *     R_(k+1) = S intersection Pre(R_k)
+ *
+ * and terminates when R_(k+1) == R_k.
+ *
+ * On success, the returned domain R satisfies:
+ * - R is a subset of S.
+ * - Every state in R admits a command whose nonempty successor
+ *   set is entirely contained in R.
+ * - R contains every other subset of S with this property.
+ *
+ * Maximality is relative to the provider's symbolic relation.
+ * It does not imply maximality for the original concrete dynamics.
+ *
+ * Validation:
+ * - safe must be compatible with predecessor.
+ * - safe must exclude outside_state.
+ *
+ * Resource behavior:
+ * - Creates two compatible working sets and one predecessor workspace.
+ * - Reuses them throughout fixed-point iteration.
+ * - Backend operations may allocate according to their own contracts.
+ * - No state enumeration or concrete set representation is required.
+ *
+ * @pre The transition relation remains unchanged during computation.
+ * @pre The symbolic safety set was constructed soundly from the
+ *      concrete specification.
+ *
+ * @note The input set is not modified.
+ * @note An empty winning domain is a successful result.
+ * @note Intermediate iterates are not certified invariant domains.
+ *       No partial result is returned after an error.
+ * @note This operation computes a domain only. Controller extraction
+ *       is a separate operation.
+ * @note Dependency errors are propagated. Error construction and
+ *       dependency operations may throw as documented by their APIs.
+ */
+template<PredecessorProvider Provider>
+[[nodiscard]]
+Result<typename Provider::Set> compute_safety_domain(
+    const Provider& predecessor,
+    const typename Provider::Set& safe)
+{
+    return detail::compute_safety_fixed_point(
+        predecessor, safe,
+        [&predecessor](const auto& current, auto& next, auto& workspace) {
+            return predecessor.compute(current, current, next, workspace);
+        });
 }
 
 } // namespace symbolic

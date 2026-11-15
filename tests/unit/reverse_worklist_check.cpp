@@ -1,0 +1,277 @@
+#include <symbolic/controllers/dense_policy_builder.hpp>
+#include <symbolic/synthesis/explicit_predecessor.hpp>
+#include <symbolic/synthesis/reachability_controller.hpp>
+#include <symbolic/synthesis/safety_controller.hpp>
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+
+namespace {
+
+using namespace symbolic;
+
+constexpr std::size_t ample_budget = 1024 * 1024;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<class T>
+T value(Result<T> result) {
+    if (!result) {
+        throw std::runtime_error(result.error().operation + " " + result.error().message);
+    }
+    return std::move(result).value();
+}
+
+constexpr std::uint64_t bit(unsigned state) {
+    return std::uint64_t{1} << state;
+}
+
+template<std::size_t States>
+struct Graph {
+    struct Workspace {
+        std::uint64_t successors{};
+        bool fail{};
+    };
+
+    std::array<std::array<std::uint64_t, 2>, States + 1> transitions{};
+    mutable std::array<std::array<std::size_t, 2>, States + 1> starts{};
+    mutable std::size_t workspace_calls{};
+    std::optional<std::pair<StateId, CommandId>> failed_query;
+
+    std::uint64_t ordinary_state_count() const noexcept { return States; }
+    std::uint64_t command_count() const noexcept { return 2; }
+
+    Result<Workspace> make_workspace() const {
+        ++workspace_calls;
+        return Result<Workspace>::success({});
+    }
+
+    Result<void> start(StateId state, CommandId command, Workspace& workspace) const {
+        check(state.value <= States && command.value >= 1 && command.value <= 2,
+              "Queried an invalid state or command");
+        const auto row = static_cast<std::size_t>(state.value);
+        const auto column = static_cast<std::size_t>(command.value - 1);
+        ++starts.at(row).at(column);
+        workspace = {
+            state == outside_state ? bit(0) : transitions.at(row).at(column),
+            failed_query == std::pair{state, command}
+        };
+        return Result<void>::success();
+    }
+
+    Result<std::optional<StateId>> next(Workspace& workspace) const {
+        using Return = Result<std::optional<StateId>>;
+        if (workspace.fail) {
+            return Return::failure(Error{
+                ErrorCode::resource_exhausted, "Graph::next", "Injected provider failure"
+            });
+        }
+        if (workspace.successors == 0) {
+            return Return::success(std::nullopt);
+        }
+        const auto state = static_cast<std::uint64_t>(std::countr_zero(workspace.successors));
+        workspace.successors &= workspace.successors - 1;
+        return Return::success(StateId{state});
+    }
+};
+
+PackedStateSet make_set(const PackedStateSet& universe, std::uint64_t mask) {
+    auto set = value(universe.make_empty());
+    while (mask != 0) {
+        const auto state = static_cast<std::uint64_t>(std::countr_zero(mask));
+        value(set.set(StateId{state}));
+        mask &= mask - 1;
+    }
+    return set;
+}
+
+DensePolicyBuilder builder(const PackedStateSet& set) {
+    return value(DensePolicyBuilder::create(set, 2));
+}
+
+template<std::size_t States>
+auto bind(const Graph<States>& graph, const PackedStateSet& set) {
+    return value(ExplicitPredecessor<Graph<States>>::create(
+        std::cref(graph), std::cref(set)));
+}
+
+void check_same_policy(const DensePolicy& expected, const DensePolicy& actual) {
+    check(value(expected.winning_domain().equals(actual.winning_domain())),
+          "Winning domain differs from on-demand synthesis");
+    for (std::uint64_t id = 0; id <= expected.ordinary_state_count(); ++id) {
+        auto wanted = value(expected.query(StateId{id}));
+        auto got = value(actual.query(StateId{id}));
+        check(wanted.index() == got.index(), "Policy decision type differs");
+        if (const auto* command = std::get_if<ApplyCommand>(&wanted)) {
+            check(command->command == std::get<ApplyCommand>(got).command,
+                  "Policy command differs from on-demand synthesis");
+        }
+    }
+}
+
+void reachability_checks() {
+    const auto universe = value(PackedStateSet::create(6));
+    const auto admissible = make_set(universe, bit(1) | bit(2) | bit(3) | bit(4) | bit(6));
+    const auto target = make_set(universe, bit(0) | bit(1) | bit(2) | bit(5));
+    Graph<6> graph;
+    graph.transitions[3] = {bit(1) | bit(2), bit(1)};
+    graph.transitions[4] = {bit(1) | bit(3), bit(0) | bit(4)};
+    graph.transitions[6] = {bit(1) | bit(5), 0};
+
+    const auto indexed = value(synthesize_reachability_controller_worklist(
+        graph, target, admissible, builder(admissible), ample_budget));
+    check(graph.workspace_calls == 1, "Indexed reachability rebuilt the index");
+    for (unsigned state = 0; state <= 6; ++state) {
+        const std::size_t expected = state == 3 || state == 4 || state == 6 ? 1 : 0;
+        check(graph.starts[state] == std::array{expected, expected},
+              "Reachability traversal visited the wrong pairs");
+    }
+    check(std::get<ApplyCommand>(value(indexed.query(StateId{3}))).command == CommandId{1},
+          "The same-layer tie did not select the smallest command");
+    check(std::get<ApplyCommand>(value(indexed.query(StateId{4}))).command == CommandId{1},
+          "The command requiring a newly winning successor was missed");
+    check(std::holds_alternative<OutsideWinningDomain>(value(indexed.query(StateId{6}))),
+          "An empty or escaping transition made a state winning");
+
+    const auto predecessor = bind(graph, admissible);
+    const auto reference = value(synthesize_reachability_controller(
+        predecessor, target, admissible, builder(admissible)));
+    check_same_policy(reference, indexed);
+
+    bool fell_back_after_indexing_started = false;
+    for (std::size_t bytes = 0; bytes <= 512; ++bytes) {
+        auto trial = graph;
+        trial.workspace_calls = 0;
+        const auto actual = value(synthesize_reachability_controller_worklist(
+            trial, target, admissible, builder(admissible), bytes));
+        check_same_policy(reference, actual);
+        fell_back_after_indexing_started |= trial.workspace_calls == 2;
+    }
+    check(fell_back_after_indexing_started, "Late reachability fallback was not exercised");
+
+    graph.failed_query = std::pair{StateId{3}, CommandId{2}};
+    const auto failure = synthesize_reachability_controller_worklist(
+        graph, target, admissible, builder(admissible), ample_budget);
+    check(!failure && failure.error().code == ErrorCode::resource_exhausted
+              && failure.error().message.find("state 3, command 2") != std::string::npos,
+          "A provider error was treated as a worklist budget cutoff");
+}
+
+template<class Provider>
+class WithoutWitnesses : private Provider {
+public:
+    explicit WithoutWitnesses(const Provider& provider) : Provider(provider) {}
+    using Provider::Set;
+    using Provider::Workspace;
+    using Provider::command_count;
+    using Provider::compatible_with;
+    using Provider::compute;
+    using Provider::find;
+    using Provider::make_empty_set;
+    using Provider::make_workspace;
+    using Provider::ordinary_state_count;
+};
+
+void safety_checks() {
+    const auto universe = value(PackedStateSet::create(4));
+    const auto safe = make_set(universe, bit(1) | bit(2) | bit(3) | bit(4));
+    Graph<4> graph;
+    graph.transitions[1] = {bit(3) | bit(4), bit(1)};
+    graph.transitions[2] = {bit(2), 0};
+    graph.transitions[3] = {bit(4), 0};
+    graph.transitions[4] = {bit(0), 0};
+
+    const auto predecessor = bind(graph, safe);
+    const auto witnessed = value(synthesize_safety_controller(
+        predecessor, safe, builder(safe)));
+    check(graph.workspace_calls == 1, "Stable safety witnesses were queried again");
+    check(graph.starts[4] == std::array<std::size_t, 2>{1, 1},
+          "An eliminated safety candidate was queried again");
+    check(std::get<ApplyCommand>(value(witnessed.query(StateId{1}))).command == CommandId{2},
+          "Safety retained a provisional witness");
+    const auto expected_domain = make_set(universe, bit(1) | bit(2));
+    check(value(witnessed.winning_domain().equals(expected_domain)),
+          "Unexpected converged safety domain");
+
+    graph.starts = {};
+    graph.workspace_calls = 0;
+    const WithoutWitnesses plain(predecessor);
+    const auto fallback = value(synthesize_safety_controller(plain, safe, builder(safe)));
+    check(graph.workspace_calls == 2, "Fallback skipped final witness extraction");
+    check_same_policy(witnessed, fallback);
+
+    graph.starts = {};
+    graph.workspace_calls = 0;
+    const auto indexed = value(synthesize_safety_controller_worklist(
+        graph, safe, builder(safe), ample_budget));
+    check(graph.workspace_calls == 1, "Indexed safety rebuilt the index");
+    for (std::size_t state = 1; state <= 4; ++state) {
+        check(graph.starts[state] == std::array<std::size_t, 2>{1, 1},
+              "Indexed safety did not start each eligible pair once");
+    }
+    check_same_policy(witnessed, indexed);
+
+    bool fell_back_after_indexing_started = false;
+    for (std::size_t bytes = 0; bytes <= 384; ++bytes) {
+        auto trial = graph;
+        trial.workspace_calls = 0;
+        const auto actual = value(synthesize_safety_controller_worklist(
+            trial, safe, builder(safe), bytes));
+        check_same_policy(witnessed, actual);
+        fell_back_after_indexing_started |= trial.workspace_calls == 2;
+    }
+    check(fell_back_after_indexing_started, "Late safety fallback was not exercised");
+}
+
+void exhaustive_checks() {
+    const auto universe = value(PackedStateSet::create(2));
+    for (std::uint64_t encoding = 0; encoding < 4096; ++encoding) {
+        Graph<2> graph;
+        graph.transitions[1] = {encoding & 7, (encoding >> 3) & 7};
+        graph.transitions[2] = {(encoding >> 6) & 7, encoding >> 9};
+        for (std::uint64_t allowed = 0; allowed < 8; allowed += 2) {
+            const auto admissible = make_set(universe, allowed);
+            const auto predecessor = bind(graph, admissible);
+            const auto safety = value(synthesize_safety_controller(
+                predecessor, admissible, builder(admissible)));
+            check_same_policy(safety, value(synthesize_safety_controller_worklist(
+                graph, admissible, builder(admissible), ample_budget)));
+
+            for (std::uint64_t goals = 0; goals < 8; ++goals) {
+                const auto target = make_set(universe, goals);
+                const auto reachability = value(synthesize_reachability_controller(
+                    predecessor, target, admissible, builder(admissible)));
+                check_same_policy(reachability, value(synthesize_reachability_controller_worklist(
+                    graph, target, admissible, builder(admissible), ample_budget)));
+            }
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    try {
+        reachability_checks();
+        safety_checks();
+        exhaustive_checks();
+        std::cout << "Reverse worklist and safety witness checks passed"
+                  << " (131,072 reachability and 16,384 safety policy comparisons)\n";
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

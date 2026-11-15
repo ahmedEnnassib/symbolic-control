@@ -26,9 +26,9 @@ APPS := $(patsubst apps/%/main.cpp,%,$(wildcard apps/*/main.cpp))
 EXECUTABLES := $(addprefix $(BIN_DIR)/,$(APPS))
 APP_OBJECTS :=
 
-CHECK_SOURCES := $(wildcard work/*_check.cpp)
+CHECK_SOURCES := $(call rwildcard,tests/,*_check.cpp)
 CHECK_OBJECTS := $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(CHECK_SOURCES))
-CHECK_EXECUTABLES := $(patsubst work/%.cpp,$(BIN_DIR)/checks/%,$(CHECK_SOURCES))
+CHECK_EXECUTABLES := $(patsubst tests/%.cpp,$(BIN_DIR)/checks/%,$(CHECK_SOURCES))
 
 .PHONY: all library apps check clean
 
@@ -64,7 +64,7 @@ endef
 
 $(foreach app,$(APPS),$(eval $(call APP_RULE,$(app))))
 
-$(CHECK_EXECUTABLES): $(BIN_DIR)/checks/%: $(OBJ_DIR)/work/%.o $(LIBRARY)
+$(CHECK_EXECUTABLES): $(BIN_DIR)/checks/%: $(OBJ_DIR)/tests/%.o $(LIBRARY)
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 

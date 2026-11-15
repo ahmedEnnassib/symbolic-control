@@ -6,11 +6,14 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 
 #include <symbolic/controllers/policy_builder.hpp>
 #include <symbolic/core/result.hpp>
+#include <symbolic/sets/packed_state_set.hpp>
 #include <symbolic/synthesis/command_witness.hpp>
 #include <symbolic/synthesis/predecessor.hpp>
+#include <symbolic/transitions/successor_provider.hpp>
 
 namespace symbolic {
 
@@ -86,7 +89,9 @@ namespace symbolic {
  * - Their configuration and membership remain unchanged.
  * - builder is owned by this operation and consumed even on failure.
  * - Working sets and provider workspace may allocate.
- * - Witness-extraction workspace is reused across queries.
+ * - Providers with compute_with_witnesses() use a reusable buffer of
+ *   (state, command) pairs. Only witnesses from the converged pass are used.
+ * - Other providers reuse a workspace for final witness extraction.
  * - No full transition relation needs to be materialized.
  *
  * The returned policy must not borrow temporary synthesis storage.
@@ -117,6 +122,29 @@ Result<typename Builder::Policy> synthesize_safety_controller(
     const Provider& provider,
     const typename Provider::Set& safe,
     Builder builder);
+
+/**
+ * @brief Synthesizes safety using a reverse index and a removal worklist.
+ * @param max_worklist_bytes Peak allocation bytes for the index, its build
+ *        buffers, and the worklist. Set, provider, and policy allocations
+ *        are separate.
+ *
+ * Returns the maximal safety domain, with the lowest surviving command ID
+ * per state. Zero budget or an index that cannot fit the budget or compact
+ * identifiers selects on-demand synthesis before any decisions are recorded.
+ * Provider and allocation failures are errors.
+ *
+ * @pre The state and command encodings match those of transitions.
+ */
+template<SuccessorProvider Transitions, PolicyBuilder Builder>
+    requires std::same_as<typename Builder::Set, PackedStateSet>
+          && std::move_constructible<Builder>
+[[nodiscard]]
+Result<typename Builder::Policy> synthesize_safety_controller_worklist(
+    const Transitions& transitions,
+    const PackedStateSet& safe,
+    Builder builder,
+    std::size_t max_worklist_bytes);
 
 }
 #include <symbolic/synthesis/safety_controller.tpp>

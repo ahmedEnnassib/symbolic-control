@@ -6,11 +6,14 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 
 #include <symbolic/controllers/policy_builder.hpp>
 #include <symbolic/core/result.hpp>
+#include <symbolic/sets/packed_state_set.hpp>
 #include <symbolic/synthesis/command_witness.hpp>
 #include <symbolic/synthesis/predecessor.hpp>
+#include <symbolic/transitions/successor_provider.hpp>
 
 namespace symbolic {
 
@@ -145,6 +148,32 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
     const typename Provider::Set& target,
     const typename Provider::Set& admissible,
     Builder builder);
+
+/**
+ * @brief Synthesizes reachability using a reverse transition index.
+ * @param max_worklist_bytes Peak allocation bytes for the index, its build
+ *        buffers, and the worklist. Set, provider, and policy allocations
+ *        are separate.
+ *
+ * Uses the same winning layers and lowest-ID command per layer as the
+ * explicit on-demand solver. Zero budget or an index that cannot fit the
+ * budget or compact identifiers selects on-demand synthesis before any
+ * decisions are recorded. Provider and allocation failures are errors.
+ * Only outgoing transitions of admissible nonterminal states are queried
+ * by the index builder.
+ *
+ * @pre The state and command encodings match those of transitions.
+ */
+template<SuccessorProvider Transitions, PolicyBuilder Builder>
+    requires std::same_as<typename Builder::Set, PackedStateSet>
+          && std::move_constructible<Builder>
+[[nodiscard]]
+Result<typename Builder::Policy> synthesize_reachability_controller_worklist(
+    const Transitions& transitions,
+    const PackedStateSet& target,
+    const PackedStateSet& admissible,
+    Builder builder,
+    std::size_t max_worklist_bytes);
 
 } // namespace symbolic
 
