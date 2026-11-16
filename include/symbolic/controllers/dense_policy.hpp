@@ -7,8 +7,8 @@
 
 #include <cstdint>
 #include <span>
-#include <vector>
 
+#include <symbolic/controllers/detail/dense_command_table.hpp>
 #include <symbolic/controllers/policy.hpp>
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
@@ -22,6 +22,7 @@ class DensePolicyBuilder;
  * @brief Dense deterministic policy over a packed winning domain.
  *
  * Stores one command identifier for each state, including state zero.
+ * The table uses the smallest unsigned integer width that fits command_count().
  *
  * Internal representation:
  * - Outside winning domain: command is zero.
@@ -170,11 +171,11 @@ private:
     DensePolicy(
         Set winning_domain,
         std::uint64_t command_count,
-        std::vector<CommandId> commands) noexcept;
+        detail::DenseCommandTable commands) noexcept;
 
     Set winning_domain_;
     std::uint64_t command_count_;
-    std::vector<CommandId> commands_;
+    detail::DenseCommandTable commands_;
 };
 
 static_assert(StateFeedbackPolicy<DensePolicy>);

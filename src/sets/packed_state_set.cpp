@@ -1,6 +1,7 @@
 #include <symbolic/sets/packed_state_set.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <new>
@@ -9,6 +10,66 @@
 #include <vector>
 
 namespace symbolic {
+
+namespace {
+
+using Word = PackedStateSet::Word;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SYMBOLIC_RESTRICT __restrict__
+#else
+#define SYMBOLIC_RESTRICT
+#endif
+
+template<class Combine>
+void combine_disjoint_words(
+    Word* SYMBOLIC_RESTRICT output,
+    const Word* left,
+    const Word* right,
+    std::size_t size,
+    Combine combine) noexcept
+{
+    for (std::size_t i = 0; i < size; ++i) {
+        output[i] = combine(left[i], right[i]);
+    }
+}
+
+template<class Combine>
+void combine_in_place_words(
+    Word* SYMBOLIC_RESTRICT output,
+    const Word* other,
+    std::size_t size,
+    Combine combine) noexcept
+{
+    for (std::size_t i = 0; i < size; ++i) {
+        output[i] = combine(output[i], other[i]);
+    }
+}
+
+#undef SYMBOLIC_RESTRICT
+
+template<class Combine>
+void combine_words(
+    Word* output, const Word* left, const Word* right, std::size_t size,
+    Combine combine) noexcept
+{
+    // Each set owns its buffer. Overlapping buffers therefore have equal bases.
+    if (output == left && output == right) {
+        for (std::size_t i = 0; i < size; ++i) {
+            output[i] = combine(output[i], output[i]);
+        }
+    } else if (output == left) {
+        combine_in_place_words(output, right, size, combine);
+    } else if (output == right) {
+        combine_in_place_words(output, left, size, [combine](Word current, Word other) {
+            return combine(other, current);
+        });
+    } else {
+        combine_disjoint_words(output, left, right, size, combine);
+    }
+}
+
+} // namespace
 
 PackedStateSet::PackedStateSet(
     std::shared_ptr<const Universe> universe,
@@ -253,14 +314,8 @@ Result<void> PackedStateSet::assign_union(
         });
     }
 
-    for (std::size_t i = 0;
-         i < words_.size();
-         ++i) {
-
-        words_[i] =
-            a.words_[i]
-            | b.words_[i];
-    }
+    combine_words(words_.data(), a.words_.data(), b.words_.data(), words_.size(),
+                  [](Word left, Word right) { return left | right; });
 
     return Result<void>::success();
 }
@@ -279,14 +334,8 @@ Result<void> PackedStateSet::assign_intersection(
         });
     }
 
-    for (std::size_t i = 0;
-         i < words_.size();
-         ++i) {
-
-        words_[i] =
-            a.words_[i]
-            & b.words_[i];
-    }
+    combine_words(words_.data(), a.words_.data(), b.words_.data(), words_.size(),
+                  [](Word left, Word right) { return left & right; });
 
     return Result<void>::success();
 }
@@ -305,16 +354,9 @@ Result<void> PackedStateSet::assign_difference(
         });
     }
 
-    for (std::size_t i = 0;
-         i < words_.size();
-         ++i) {
-
-        words_[i] =
-            a.words_[i]
-            & ~b.words_[i];
-    }
-
-    mask_unused_bits();
+    // The left operand already has zero padding bits.
+    combine_words(words_.data(), a.words_.data(), b.words_.data(), words_.size(),
+                  [](Word left, Word right) { return left & ~right; });
 
     return Result<void>::success();
 }

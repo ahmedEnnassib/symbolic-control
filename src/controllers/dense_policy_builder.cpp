@@ -7,7 +7,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <symbolic/controllers/dense_policy.hpp>
 #include <symbolic/core/error.hpp>
@@ -19,7 +18,7 @@ namespace symbolic {
 DensePolicyBuilder::DensePolicyBuilder(
     Set recorded_domain,
     std::uint64_t command_count,
-    std::vector<CommandId> commands) noexcept
+    detail::DenseCommandTable commands) noexcept
     : recorded_domain_(std::move(recorded_domain)),
       command_count_(command_count),
       commands_(std::move(commands))
@@ -56,9 +55,7 @@ Result<DensePolicyBuilder> DensePolicyBuilder::create(
     const auto table_size =
         static_cast<std::size_t>(state_count) + 1;
 
-    const std::vector<CommandId> capacity_probe;
-
-    if (table_size > capacity_probe.max_size()) {
+    if (table_size > detail::DenseCommandTable::max_entries(command_count)) {
         return failure(
             ErrorCode::resource_exhausted,
             "The command table exceeds vector capacity.");
@@ -72,9 +69,7 @@ Result<DensePolicyBuilder> DensePolicyBuilder::create(
                 std::move(domain_result).error());
         }
 
-        std::vector<CommandId> commands(
-            table_size,
-            CommandId{0});
+        auto commands = detail::DenseCommandTable::zeroed(table_size, command_count);
 
         return Result<DensePolicyBuilder>::success(
             DensePolicyBuilder(
@@ -146,7 +141,7 @@ Result<void> DensePolicyBuilder::record_command(
     }
 
     // This trivial assignment cannot fail after recording membership.
-    commands_[static_cast<std::size_t>(state.value)] = command;
+    commands_.set(static_cast<std::size_t>(state.value), command);
 
     return Result<void>::success();
 }

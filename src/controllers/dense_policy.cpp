@@ -8,7 +8,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <symbolic/controllers/policy.hpp>
 #include <symbolic/core/error.hpp>
@@ -20,7 +19,7 @@ namespace symbolic {
 DensePolicy::DensePolicy(
     Set winning_domain,
     std::uint64_t command_count,
-    std::vector<CommandId> commands) noexcept
+    detail::DenseCommandTable commands) noexcept
     : winning_domain_(std::move(winning_domain)),
       command_count_(command_count),
       commands_(std::move(commands))
@@ -71,9 +70,7 @@ Result<DensePolicy> DensePolicy::create(
             "The command table must contain one entry for each state, including zero.");
     }
 
-    const std::vector<CommandId> capacity_probe;
-
-    if (table_size > capacity_probe.max_size()) {
+    if (table_size > detail::DenseCommandTable::max_entries(command_count)) {
         return failure(
             ErrorCode::resource_exhausted,
             "The command table exceeds vector capacity.");
@@ -142,9 +139,7 @@ Result<DensePolicy> DensePolicy::create(
     }
 
     try {
-        std::vector<CommandId> owned_commands(
-            commands.begin(),
-            commands.end());
+        auto owned_commands = detail::DenseCommandTable::copy_of(commands, command_count);
 
         return Result<DensePolicy>::success(DensePolicy(
             std::move(winning_domain),
@@ -186,7 +181,7 @@ Result<PolicyDecision> DensePolicy::query(StateId state) const
     }
 
     const auto index = static_cast<std::size_t>(state.value);
-    const CommandId command = commands_[index];
+    const CommandId command = commands_.get(index);
 
     if (command.value == 0) {
         return Result<PolicyDecision>::success(

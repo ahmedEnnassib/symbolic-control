@@ -6,8 +6,8 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
 
+#include <symbolic/controllers/detail/dense_command_table.hpp>
 #include <symbolic/controllers/dense_policy.hpp>
 #include <symbolic/controllers/policy_builder.hpp>
 #include <symbolic/core/ids.hpp>
@@ -189,11 +189,11 @@ private:
     DensePolicyBuilder(
         Set recorded_domain,
         std::uint64_t command_count,
-        std::vector<CommandId> commands) noexcept;
+        detail::DenseCommandTable commands) noexcept;
 
     Set recorded_domain_;
     std::uint64_t command_count_;
-    std::vector<CommandId> commands_;
+    detail::DenseCommandTable commands_;
 };
 
 static_assert(PolicyBuilder<DensePolicyBuilder>);
