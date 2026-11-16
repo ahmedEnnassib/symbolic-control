@@ -202,7 +202,29 @@ template<BoxEnclosureProvider EnclosureProvider>
 Result<std::optional<StateId>> BoxSuccessorCursor<EnclosureProvider>::next(
     Workspace& workspace) const
 {
-    using Output = Result<std::optional<StateId>>;
+    return take_next<false>(workspace);
+}
+
+template<BoxEnclosureProvider EnclosureProvider>
+    requires std::move_constructible<
+        typename EnclosureProvider::Workspace>
+Result<std::optional<SuccessorRange>>
+BoxSuccessorCursor<EnclosureProvider>::next_range(Workspace& workspace) const
+{
+    return take_next<true>(workspace);
+}
+
+template<BoxEnclosureProvider EnclosureProvider>
+    requires std::move_constructible<
+        typename EnclosureProvider::Workspace>
+template<bool WholeRun>
+auto BoxSuccessorCursor<EnclosureProvider>::take_next(
+    Workspace& workspace) const -> Result<std::optional<Step<WholeRun>>>
+{
+    using Output = Result<std::optional<Step<WholeRun>>>;
+    constexpr auto operation = WholeRun
+        ? "BoxSuccessorCursor::next_range"
+        : "BoxSuccessorCursor::next";
 
     const UniformGrid& grid = transitions_->grid();
     const std::size_t dimension = grid.dimension();
@@ -210,7 +232,7 @@ Result<std::optional<StateId>> BoxSuccessorCursor<EnclosureProvider>::next(
     if (workspace.owner_ != this || workspace.axes_.size() != dimension) {
         return Output::failure({
             ErrorCode::incompatible_configuration,
-            "BoxSuccessorCursor::next",
+            operation,
             "The workspace is moved-from or belongs to another cursor."
         });
     }
@@ -218,21 +240,38 @@ Result<std::optional<StateId>> BoxSuccessorCursor<EnclosureProvider>::next(
     if (!workspace.query_valid_) {
         return Output::failure({
             ErrorCode::invalid_argument,
-            "BoxSuccessorCursor::next",
+            operation,
             "No valid query is active; call start() first."
         });
     }
 
     if (workspace.outside_pending_) {
         workspace.outside_pending_ = false;
-        return Output::success(outside_state);
+        if constexpr (WholeRun) {
+            return Output::success(SuccessorRange{outside_state, outside_state});
+        } else {
+            return Output::success(outside_state);
+        }
     }
 
     if (!workspace.ordinary_pending_) {
         return Output::success(std::nullopt);
     }
 
-    const StateId result = workspace.next_state_;
+    const StateId first = workspace.next_state_;
+    const Step<WholeRun> result = [&] {
+        if constexpr (WholeRun) {
+            CellIndex& coordinate = workspace.coordinates_[0];
+            const auto interval = workspace.interval_indices_[0];
+            const CellIndex last = workspace.axes_[0].intervals[interval].last;
+            // Axis zero has stride one. Jump to the last ID of this run.
+            workspace.next_state_.value += last - coordinate;
+            coordinate = last;
+            return SuccessorRange{first, workspace.next_state_};
+        } else {
+            return first;
+        }
+    }();
     // Change one coordinate at a time. Each intermediate identifier is a
     // valid mixed-radix combination of in-range coordinates.
     for (std::size_t i = 0; i < dimension; ++i) {

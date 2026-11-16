@@ -6,9 +6,11 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <vector>
 
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
@@ -79,6 +81,7 @@ public:
 
         const Transitions* transitions_;
         typename Transitions::Workspace transition_workspace_;
+        std::vector<typename Transitions::Workspace> additional_workspaces_;
     };
 
     /**
@@ -105,6 +108,22 @@ public:
     static Result<ExplicitPredecessor> create(
         std::reference_wrapper<const Transitions> transitions,
         std::reference_wrapper<const Set> universe_reference);
+
+    /**
+     * @brief Enables up to worker_count concurrent candidate scans.
+     *
+     * A positive worker count is required. The effective limit is
+     * bounded by the number of packed output words. Each worker has
+     * its own transition workspace. find() runs on the caller.
+     *
+     * @pre Each dependency supports concurrent calls with independent
+     *      workspaces when worker_count exceeds one.
+     */
+    [[nodiscard]]
+    static Result<ExplicitPredecessor> create(
+        std::reference_wrapper<const Transitions> transitions,
+        std::reference_wrapper<const Set> universe_reference,
+        std::size_t worker_count);
 
     ExplicitPredecessor(const ExplicitPredecessor&) = default;
     ExplicitPredecessor(ExplicitPredecessor&&) noexcept = default;
@@ -139,9 +158,9 @@ public:
     /**
      * @brief Creates reusable transition-query storage.
      *
-     * Dependency errors are propagated.
-     * No successor list or additional coordinate buffers are allocated
-     * by the predecessor itself.
+     * Dependency errors are propagated. Parallel configurations allocate
+     * one transition workspace per worker. Compatible workspaces created
+     * with fewer workers limit the parallelism available to a call.
      */
     [[nodiscard]]
     Result<Workspace> make_workspace() const;
@@ -228,7 +247,9 @@ public:
      * @note Identifier iteration must avoid overflow at maximum values.
      * @note Concurrent calls require independent output/workspace storage,
      *       stable inputs, and thread-safe transition dependencies.
-     * @note Adds no allocation beyond dependency operations and errors.
+     * @note In serial mode adds no allocation beyond dependency operations
+     *       and errors. Parallel scans start workers for calls spanning
+     *       multiple candidate words.
      */
     [[nodiscard]]
     Result<void> compute(
@@ -246,9 +267,10 @@ public:
      * Callback errors are propagated. On failure, output and any effects
      * of callbacks already invoked may be partial.
      *
-     * The accepted state is visible in output when the callback runs.
-     * Internal callbacks that only consume the witness can opt into
-     * publishing output one word at a time.
+     * Callbacks run in ascending state order on the calling thread.
+     * The accepted state is visible in output when a public callback runs.
+     * Internal callbacks that only consume the witness may instead receive
+     * buffered results after parallel evaluation.
      *
      * @pre The callback does not modify target, candidates, output, or
      *      workspace.
@@ -274,16 +296,38 @@ private:
         std::span<const Set::Word> target_words,
         std::uint64_t state_count,
         std::uint64_t command_count,
-        Workspace& workspace) const;
+        typename Transitions::Workspace& workspace) const;
+
+    template<bool BatchOutput, class OnWitness>
+    Result<void> scan_words(
+        std::span<const Set::Word> target_words,
+        std::span<const Set::Word> candidate_words,
+        Set& output,
+        std::size_t begin,
+        std::size_t end,
+        typename Transitions::Workspace& workspace,
+        OnWitness& on_witness) const;
+
+    template<class OnWitness>
+    Result<void> compute_parallel(
+        const Set& target,
+        const Set& candidates,
+        Set& output,
+        Workspace& workspace,
+        std::size_t worker_count,
+        OnWitness& on_witness) const;
 
     ExplicitPredecessor(
         const Transitions& transitions,
-        const Set& universe_reference) noexcept
+        const Set& universe_reference,
+        std::size_t worker_count) noexcept
         : transitions_(&transitions),
-          universe_reference_(&universe_reference) {}
+          universe_reference_(&universe_reference),
+          worker_count_(worker_count) {}
 
     const Transitions* transitions_;
     const Set* universe_reference_;
+    std::size_t worker_count_;
 };
 
 } // namespace symbolic

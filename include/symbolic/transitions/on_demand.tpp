@@ -10,6 +10,7 @@
 
 #include <symbolic/transitions/on_demand.hpp>
 
+#include <cfenv>
 #include <cstddef>
 #include <functional>
 #include <new>
@@ -261,18 +262,37 @@ Result<BoxSuccessorsView> OnDemandTransitions<EnclosureProvider>::successors(
         });
     }
 
-    Result<void> bounds = grid_->cell_bounds(state, cell);
-
-    if (!bounds) {
-        return Output::failure(detail::with_transition_context(
-            std::move(bounds).error(), "cell bounds", state, command));
+    // Outward bounds can vary across rounding modes. Track the SSE rounding
+    // bits as well on x86, where they can be set independently of x87.
+    const int rounding_mode = std::fegetround();
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    const unsigned simd_rounding = _mm_getcsr() & _MM_ROUND_MASK;
+#else
+    constexpr unsigned simd_rounding = 0;
+#endif
+    const auto rounding = std::pair{rounding_mode, simd_rounding};
+    if (workspace.cached_cell_ != state ||
+        rounding_mode < 0 || workspace.cached_cell_rounding_ != rounding) {
+        // A failed write may have modified the buffer.
+        workspace.cached_cell_ = outside_state;
+        auto bounds = grid_->cell_bounds(state, cell);
+        if (!bounds) {
+            return Output::failure(detail::with_transition_context(
+                std::move(bounds).error(), "cell bounds", state, command));
+        }
+        workspace.cached_cell_ = state;
+        workspace.cached_cell_rounding_ = rounding;
     }
 
-    Result<void> decoded = commands_->command(command, workspace.command_);
-
-    if (!decoded) {
-        return Output::failure(detail::with_transition_context(
-            std::move(decoded).error(), "command decoding", state, command));
+    // Command coordinates are copied exactly from the immutable command set.
+    if (workspace.cached_command_ != command) {
+        workspace.cached_command_ = CommandId{0};
+        auto decoded = commands_->command(command, workspace.command_);
+        if (!decoded) {
+            return Output::failure(detail::with_transition_context(
+                std::move(decoded).error(), "command decoding", state, command));
+        }
+        workspace.cached_command_ = command;
     }
 
     const MutableBoxView reachable{

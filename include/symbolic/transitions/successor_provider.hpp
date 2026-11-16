@@ -141,4 +141,26 @@ concept SuccessorProvider =
         -> std::same_as<Result<std::optional<StateId>>>;
 };
 
+/** @brief Inclusive interval of consecutive symbolic state identifiers. */
+struct SuccessorRange {
+    StateId first;
+    StateId last;
+};
+
+/**
+ * @brief Optional cursor operation for consuming consecutive successors.
+ *
+ * next_range() follows the same cursor and error protocol as next().
+ * Expanding each range in increasing order yields the same sequence as
+ * individual traversal. Ranges may be singletons, including {0, 0}, and
+ * can be interleaved with calls to next() after the same start().
+ */
+template<class Provider>
+concept RangeSuccessorProvider =
+    SuccessorProvider<Provider> &&
+    requires(const Provider& provider, typename Provider::Workspace& workspace) {
+        { provider.next_range(workspace) }
+            -> std::same_as<Result<std::optional<SuccessorRange>>>;
+    };
+
 } // namespace symbolic

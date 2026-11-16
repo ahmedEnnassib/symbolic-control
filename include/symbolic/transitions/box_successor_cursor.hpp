@@ -8,6 +8,7 @@
 #include <concepts>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <vector>
 
 #include <symbolic/abstraction/box_successors.hpp>
@@ -21,7 +22,7 @@
 namespace symbolic {
 
 /**
- * @brief Traverses compact physical successors one identifier at a time.
+ * @brief Traverses compact physical successors as identifiers or consecutive ranges.
  *
  * Adapts OnDemandTransitions to the SuccessorProvider interface.
  *
@@ -249,7 +250,24 @@ public:
     Result<std::optional<StateId>> next(
         Workspace& workspace) const;
 
+    /**
+     * @brief Consumes the remaining run on the current first-axis interval.
+     *
+     * The outside state is a singleton range. An empty optional means
+     * exhaustion. Follows the same cursor protocol as next().
+     */
+    [[nodiscard]]
+    Result<std::optional<SuccessorRange>> next_range(
+        Workspace& workspace) const;
+
 private:
+    template<bool WholeRun>
+    using Step = std::conditional_t<WholeRun, SuccessorRange, StateId>;
+
+    template<bool WholeRun>
+    Result<std::optional<Step<WholeRun>>> take_next(
+        Workspace& workspace) const;
+
     const Transitions* transitions_;
 };
 

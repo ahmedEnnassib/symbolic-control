@@ -1,0 +1,198 @@
+#include <symbolic/synthesis/explicit_predecessor.hpp>
+
+#include <atomic>
+#include <cfenv>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace symbolic;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<class T>
+T value(Result<T> result) {
+    if (!result) {
+        throw std::runtime_error(result.error().operation + " " + result.error().message);
+    }
+    return std::move(result).value();
+}
+
+struct StateCursor {
+    struct Workspace {
+        std::optional<SuccessorRange> pending;
+    };
+
+    const int rounding_mode;
+    const std::thread::id caller = std::this_thread::get_id();
+    const StateId failure_state{261};
+    mutable std::atomic<unsigned> worker_queries{0};
+
+    std::uint64_t ordinary_state_count() const noexcept { return 260; }
+    std::uint64_t command_count() const noexcept { return 3; }
+
+    Result<Workspace> make_workspace() const {
+        return Result<Workspace>::success({});
+    }
+
+    Result<void> start(StateId state, CommandId command, Workspace& workspace) const {
+        if (std::this_thread::get_id() != caller) {
+            worker_queries.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (state == failure_state || std::fegetround() != rounding_mode) {
+            workspace.pending.reset();
+            return Result<void>::failure({
+                ErrorCode::numerical_failure, "StateCursor::start", "Fixture query failed."
+            });
+        }
+
+        if (state == outside_state) {
+            workspace.pending = SuccessorRange{outside_state, outside_state};
+        } else if (command.value == 1) {
+            if (state.value % 4 == 2) {
+                workspace.pending.reset();
+            } else {
+                workspace.pending = SuccessorRange{StateId{63}, StateId{193}};
+            }
+        } else {
+            // Both commands 2 and 3 are potential winners, so test the tie break.
+            workspace.pending = SuccessorRange{StateId{8}, StateId{15}};
+        }
+        return Result<void>::success();
+    }
+
+    Result<std::optional<StateId>> next(Workspace& workspace) const {
+        if (!workspace.pending) {
+            return Result<std::optional<StateId>>::success(std::nullopt);
+        }
+        const StateId result = workspace.pending->first;
+        if (result == workspace.pending->last) {
+            workspace.pending.reset();
+        } else {
+            ++workspace.pending->first.value;
+        }
+        return Result<std::optional<StateId>>::success(result);
+    }
+};
+
+struct RangeCursor : StateCursor {
+    bool malformed = false;
+    mutable std::atomic<unsigned> range_queries{0};
+
+    Result<std::optional<SuccessorRange>> next_range(Workspace& workspace) const {
+        range_queries.fetch_add(1, std::memory_order_relaxed);
+        auto pending = std::exchange(workspace.pending, std::nullopt);
+        if (malformed && pending) {
+            pending->last = StateId{261};
+        }
+        return Result<std::optional<SuccessorRange>>::success(pending);
+    }
+};
+
+void check_packed_ranges_and_workers() {
+    std::fenv_t saved{};
+    check(std::fegetenv(&saved) == 0 && std::fesetround(FE_UPWARD) == 0,
+          "Unable to select the test rounding mode");
+
+    const StateCursor scalar{FE_UPWARD};
+    const RangeCursor ranged{{FE_UPWARD}};
+    auto target = value(PackedStateSet::create(scalar.ordinary_state_count()));
+    auto candidates = value(target.make_empty());
+    auto serial_output = value(target.make_empty());
+    auto parallel_output = value(target.make_empty());
+    for (std::uint64_t id = 0; id <= scalar.ordinary_state_count(); ++id) {
+        value(target.set(StateId{id}));
+        value(candidates.set(StateId{id}, id % 7 != 1));
+    }
+
+    using Parallel = ExplicitPredecessor<RangeCursor>;
+    const auto invalid_workers = Parallel::create(std::cref(ranged), std::cref(target), 0);
+    check(!invalid_workers && invalid_workers.error().code == ErrorCode::invalid_argument,
+          "A zero worker count was accepted");
+    const auto serial = value(ExplicitPredecessor<StateCursor>::create(
+        std::cref(scalar), std::cref(target)));
+    const auto parallel = value(Parallel::create(std::cref(ranged), std::cref(target), 3));
+    auto serial_workspace = value(serial.make_workspace());
+    auto parallel_workspace = value(parallel.make_workspace());
+
+    for (const std::uint64_t hole : {0, 8, 63, 64, 127, 128, 191, 192, 193, 194}) {
+        value(target.set(StateId{hole}, false));
+
+        using Witness = std::pair<StateId, CommandId>;
+        std::vector<Witness> expected, reported;
+        value(serial.compute_with_witnesses(
+            target, candidates, serial_output, serial_workspace,
+            [&](StateId state, CommandId command) {
+                expected.emplace_back(state, command);
+                return Result<void>::success();
+            }));
+
+        value(parallel.compute_with_witnesses(
+            target, candidates, parallel_output, parallel_workspace,
+            detail::WitnessWithoutOutputAccess{[&](StateId state, CommandId command) {
+                check(std::this_thread::get_id() == ranged.caller, "Callback ran on a worker");
+                reported.emplace_back(state, command);
+                return Result<void>::success();
+            }}));
+        check(value(serial_output.equals(parallel_output)) && expected == reported,
+              "Parallel range evaluation changed the serial output or witnesses");
+
+        value(parallel.compute(target, candidates, parallel_output, parallel_workspace));
+        check(value(serial_output.equals(parallel_output)), "Plain parallel compute disagreed");
+
+        // Public callbacks can inspect partial output even with parallelism configured.
+        value(parallel.compute_with_witnesses(
+            target, candidates, parallel_output, parallel_workspace,
+            [&](StateId state, CommandId) {
+                check(value(parallel_output.contains(state)), "Current witness was not visible");
+                if (state.value < scalar.ordinary_state_count()) {
+                    check(!value(parallel_output.contains(StateId{state.value + 1})),
+                          "A future witness was already visible");
+                }
+                return Result<void>::success();
+            }));
+
+        value(target.set(StateId{hole}));
+    }
+
+    check(ranged.worker_queries.load() > 0 && ranged.range_queries.load() > 0,
+          "Packed range queries did not run on workers");
+
+    const RangeCursor invalid_range{{FE_UPWARD}, true};
+    const auto invalid = value(Parallel::create(std::cref(invalid_range), std::cref(target)));
+    auto invalid_workspace = value(invalid.make_workspace());
+    const auto out_of_range = invalid.find(StateId{5}, target, invalid_workspace);
+    check(!out_of_range && out_of_range.error().code == ErrorCode::internal_invariant_violation,
+          "Out-of-range successor interval was accepted");
+
+    const RangeCursor failing{{FE_UPWARD, std::this_thread::get_id(), StateId{200}}};
+    const auto fails = value(Parallel::create(std::cref(failing), std::cref(target), 3));
+    auto failing_workspace = value(fails.make_workspace());
+    const auto worker_error = fails.compute(target, candidates, parallel_output, failing_workspace);
+    check(!worker_error && worker_error.error().code == ErrorCode::numerical_failure &&
+              worker_error.error().message.find("candidate 200") != std::string::npos,
+          "Transition failure from a worker lost its code or context");
+
+    check(std::fesetenv(&saved) == 0, "Unable to restore the test rounding mode");
+}
+
+} // namespace
+
+int main() {
+    try {
+        check_packed_ranges_and_workers();
+        std::cout << "Packed successor and parallel predecessor checks passed\n";
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

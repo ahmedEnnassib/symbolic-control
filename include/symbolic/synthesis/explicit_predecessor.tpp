@@ -1,11 +1,19 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -29,6 +37,48 @@ struct PackedStateSetWordWriter {
     }
 };
 
+struct IgnoreWitness {
+    Result<void> operator()(StateId, CommandId) const {
+        return Result<void>::success();
+    }
+};
+
+template<>
+inline constexpr bool witness_ignores_output<IgnoreWitness> = true;
+
+[[nodiscard]]
+inline Result<void> predecessor_candidate_error(Error error, StateId state)
+{
+    error.message += " [ExplicitPredecessor::compute: candidate "
+        + std::to_string(state.value) + "]";
+    return Result<void>::failure(std::move(error));
+}
+
+[[nodiscard]]
+inline bool contains_successor_range(
+    std::span<const PackedStateSet::Word> words, SuccessorRange range) noexcept
+{
+    using Word = PackedStateSet::Word;
+    constexpr Word all = ~Word{0};
+    const auto first_word = static_cast<std::size_t>(range.first.value / 64u);
+    const auto last_word = static_cast<std::size_t>(range.last.value / 64u);
+    const Word first_mask = all << (range.first.value % 64u);
+    const Word last_mask = all >> (63u - range.last.value % 64u);
+
+    if (first_word == last_word) {
+        const Word mask = first_mask & last_mask;
+        return (words[first_word] & mask) == mask;
+    }
+
+    if ((words[first_word] & first_mask) != first_mask ||
+        (words[last_word] & last_mask) != last_mask) {
+        return false;
+    }
+
+    const auto middle = words.subspan(first_word + 1, last_word - first_word - 1);
+    return std::ranges::all_of(middle, [](Word word) { return word == all; });
+}
+
 } // namespace detail
 
 template<SuccessorProvider Transitions>
@@ -45,6 +95,16 @@ Result<ExplicitPredecessor<Transitions>>
 ExplicitPredecessor<Transitions>::create(
     std::reference_wrapper<const Transitions> transitions,
     std::reference_wrapper<const Set> universe_reference)
+{
+    return create(transitions, universe_reference, 1);
+}
+
+template<SuccessorProvider Transitions>
+Result<ExplicitPredecessor<Transitions>>
+ExplicitPredecessor<Transitions>::create(
+    std::reference_wrapper<const Transitions> transitions,
+    std::reference_wrapper<const Set> universe_reference,
+    std::size_t worker_count)
 {
     const auto& provider = transitions.get();
     const auto& universe = universe_reference.get();
@@ -66,25 +126,58 @@ ExplicitPredecessor<Transitions>::create(
         });
     }
 
-    return Result<ExplicitPredecessor>::success(
-        ExplicitPredecessor(provider, universe));
+    if (worker_count == 0) {
+        return Result<ExplicitPredecessor>::failure(Error{
+            ErrorCode::invalid_argument,
+            "ExplicitPredecessor::create",
+            "The worker count must be positive."
+        });
+    }
+
+    return Result<ExplicitPredecessor>::success(ExplicitPredecessor(
+        provider, universe, std::min(worker_count, universe.words().size())));
 }
 
 template<SuccessorProvider Transitions>
 Result<typename ExplicitPredecessor<Transitions>::Workspace>
 ExplicitPredecessor<Transitions>::make_workspace() const
 {
-    auto result = transitions_->make_workspace();
+    using Output = Result<Workspace>;
 
-    if (!result) {
-        auto error = std::move(result).error();
+    const auto failure = [](Error error) {
         error.message += " [ExplicitPredecessor::make_workspace]";
+        return Output::failure(std::move(error));
+    };
 
-        return Result<Workspace>::failure(std::move(error));
+    try {
+        auto first = transitions_->make_workspace();
+        if (!first) {
+            return failure(std::move(first).error());
+        }
+
+        Workspace workspace(transitions_, std::move(first).value());
+        workspace.additional_workspaces_.reserve(worker_count_ - 1);
+        for (std::size_t worker = 1; worker < worker_count_; ++worker) {
+            auto next = transitions_->make_workspace();
+            if (!next) {
+                return failure(std::move(next).error());
+            }
+            workspace.additional_workspaces_.emplace_back(std::move(next).value());
+        }
+        return Output::success(std::move(workspace));
+    } catch (const std::bad_alloc&) {
+        return Output::failure({
+            ErrorCode::resource_exhausted,
+            "ExplicitPredecessor::make_workspace",
+            "Unable to allocate worker workspaces."
+        });
+    } catch (const std::length_error&) {
+        return Output::failure({
+            ErrorCode::resource_exhausted,
+            "ExplicitPredecessor::make_workspace",
+            "Worker workspace count exceeds container capacity."
+        });
     }
-
-    return Result<Workspace>::success(
-        Workspace(transitions_, std::move(result).value()));
 }
 
 template<SuccessorProvider Transitions>
@@ -119,7 +212,8 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
     }
 
     return find_validated(
-        state, target.words(), state_count, command_count(), workspace);
+        state, target.words(), state_count, command_count(),
+        workspace.transition_workspace_);
 }
 
 template<SuccessorProvider Transitions>
@@ -128,7 +222,7 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find_validated(
     std::span<const Set::Word> target_words,
     std::uint64_t state_count,
     std::uint64_t count,
-    Workspace& workspace) const
+    typename Transitions::Workspace& workspace) const
 {
     const auto failure = [state](Error error, CommandId command) {
         error.message += " [ExplicitPredecessor::find: state "
@@ -145,10 +239,7 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find_validated(
     for (std::uint64_t id = 1; ; ++id) {
         const CommandId command{id};
 
-        auto started = transitions_->start(
-            state,
-            command,
-            workspace.transition_workspace_);
+        auto started = transitions_->start(state, command, workspace);
 
         if (!started) {
             return failure(std::move(started).error(), command);
@@ -158,35 +249,54 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find_validated(
         bool all_in_target = true;
 
         while (true) {
-            auto next = transitions_->next(
-                workspace.transition_workspace_);
-
-            if (!next) {
-                return failure(std::move(next).error(), command);
-            }
-
-            if (!next.value().has_value()) {
-                break;
-            }
-
-            const StateId successor = *next.value();
-
-            if (successor.value > state_count) {
-                return failure(Error{
-                    ErrorCode::internal_invariant_violation,
-                    "ExplicitPredecessor::find",
-                    "The transition provider returned out-of-range successor "
-                        + std::to_string(successor.value) + "."
-                }, command);
-            }
-
-            saw_successor = true;
-
-            const auto index = static_cast<std::size_t>(successor.value / 64u);
-            const auto mask = Set::Word{1} << (successor.value % 64u);
-            if ((target_words[index] & mask) == 0) {
-                all_in_target = false;
-                break;
+            if constexpr (RangeSuccessorProvider<Transitions>) {
+                auto next = transitions_->next_range(workspace);
+                if (!next) {
+                    return failure(std::move(next).error(), command);
+                }
+                if (!next.value()) {
+                    break;
+                }
+                const SuccessorRange range = *next.value();
+                if (range.first.value > range.last.value ||
+                    range.last.value > state_count) {
+                    return failure(Error{
+                        ErrorCode::internal_invariant_violation,
+                        "ExplicitPredecessor::find",
+                        "The transition provider returned invalid successor range ["
+                            + std::to_string(range.first.value) + ", "
+                            + std::to_string(range.last.value) + "]."
+                    }, command);
+                }
+                saw_successor = true;
+                if (!detail::contains_successor_range(target_words, range)) {
+                    all_in_target = false;
+                    break;
+                }
+            } else {
+                auto next = transitions_->next(workspace);
+                if (!next) {
+                    return failure(std::move(next).error(), command);
+                }
+                if (!next.value()) {
+                    break;
+                }
+                const StateId successor = *next.value();
+                if (successor.value > state_count) {
+                    return failure(Error{
+                        ErrorCode::internal_invariant_violation,
+                        "ExplicitPredecessor::find",
+                        "The transition provider returned out-of-range successor "
+                            + std::to_string(successor.value) + "."
+                    }, command);
+                }
+                saw_successor = true;
+                const auto index = static_cast<std::size_t>(successor.value / 64u);
+                const auto mask = Set::Word{1} << (successor.value % 64u);
+                if ((target_words[index] & mask) == 0) {
+                    all_in_target = false;
+                    break;
+                }
             }
         }
 
@@ -214,9 +324,7 @@ Result<void> ExplicitPredecessor<Transitions>::compute(
 {
     return compute_with_witnesses(
         target, candidates, output, workspace,
-        detail::WitnessWithoutOutputAccess{
-            [](StateId, CommandId) { return Result<void>::success(); }
-        });
+        detail::IgnoreWitness{});
 }
 
 template<SuccessorProvider Transitions>
@@ -260,28 +368,45 @@ Result<void> ExplicitPredecessor<Transitions>::compute_with_witnesses(
         });
     }
 
-    const auto failure = [](Error error, StateId state) {
-        error.message += " [ExplicitPredecessor::compute: candidate "
-            + std::to_string(state.value)
-            + "]";
-
-        return Result<void>::failure(std::move(error));
-    };
-
-    const auto state_count = ordinary_state_count();
-    const auto count = command_count();
-    const auto target_words = target.words();
-    const auto candidate_words = candidates.words();
-
     constexpr bool batch_output =
         detail::witness_ignores_output<std::remove_cvref_t<OnWitness>>;
-    if constexpr (!batch_output) {
+    if constexpr (batch_output) {
+        const auto workers = std::min(
+            worker_count_, workspace.additional_workspaces_.size() + 1);
+        if (workers > 1) {
+            const auto words = candidates.words();
+            const auto nonzero = [](Set::Word word) { return word != 0; };
+            const auto first = std::ranges::find_if(words, nonzero);
+            if (first != words.end() &&
+                std::find_if(first + 1, words.end(), nonzero) != words.end()) {
+                return compute_parallel(target, candidates, output, workspace,
+                                        workers, on_witness);
+            }
+        }
+    } else {
         output.clear();
     }
 
-    for (std::size_t word_index = 0;
-         word_index < candidate_words.size();
-         ++word_index) {
+    return scan_words<batch_output>(target.words(), candidates.words(), output,
+                                    0, candidates.words().size(),
+                                    workspace.transition_workspace_, on_witness);
+}
+
+template<SuccessorProvider Transitions>
+template<bool BatchOutput, class OnWitness>
+Result<void> ExplicitPredecessor<Transitions>::scan_words(
+    std::span<const Set::Word> target_words,
+    std::span<const Set::Word> candidate_words,
+    Set& output,
+    std::size_t begin,
+    std::size_t end,
+    typename Transitions::Workspace& workspace,
+    OnWitness& on_witness) const
+{
+    const auto state_count = ordinary_state_count();
+    const auto count = command_count();
+
+    for (std::size_t word_index = begin; word_index < end; ++word_index) {
         auto remaining = candidate_words[word_index];
         Set::Word accepted = 0;
 
@@ -297,31 +422,164 @@ Result<void> ExplicitPredecessor<Transitions>::compute_with_witnesses(
                 state, target_words, state_count, count, workspace);
 
             if (!witness) {
-                return failure(std::move(witness).error(), state);
+                return detail::predecessor_candidate_error(std::move(witness).error(), state);
             }
 
             if (const auto& command = witness.value(); command) {
                 accepted |= Set::Word{1} << bit;
-                if constexpr (!batch_output) {
+                if constexpr (!BatchOutput) {
                     detail::PackedStateSetWordWriter::write(output, word_index, accepted);
                 }
 
                 auto reported = on_witness(state, *command);
                 if (!reported) {
-                    return failure(std::move(reported).error(), state);
+                    return detail::predecessor_candidate_error(std::move(reported).error(), state);
                 }
             }
 
             // Remove the lowest remaining set bit.
             remaining &= remaining - Set::Word{1};
         }
-        if constexpr (batch_output) {
+        if constexpr (BatchOutput) {
             // Also overwrite zero candidate words to clear stale output bits.
             detail::PackedStateSetWordWriter::write(output, word_index, accepted);
         }
     }
 
     return Result<void>::success();
+}
+
+template<SuccessorProvider Transitions>
+template<class OnWitness>
+Result<void> ExplicitPredecessor<Transitions>::compute_parallel(
+    const Set& target,
+    const Set& candidates,
+    Set& output,
+    Workspace& workspace,
+    std::size_t worker_count,
+    OnWitness& on_witness) const
+{
+    constexpr bool report_witnesses =
+        !std::same_as<std::remove_cvref_t<OnWitness>, detail::IgnoreWitness>;
+    struct Chunk {
+        std::size_t begin;
+        std::size_t end;
+        std::optional<Error> error;
+        std::exception_ptr exception;
+        std::vector<CommandId> commands;
+    };
+
+    const auto target_words = target.words();
+    const auto candidate_words = candidates.words();
+    const std::size_t words_per_worker = candidate_words.size() / worker_count;
+    const std::size_t extra_words = candidate_words.size() % worker_count;
+    constexpr auto operation = "ExplicitPredecessor::compute";
+
+    std::fenv_t environment{};
+    if (std::fegetenv(&environment) != 0) {
+        return Result<void>::failure({
+            ErrorCode::backend_failure, operation,
+            "Unable to read the caller's floating-point environment."
+        });
+    }
+
+    try {
+        std::vector<Chunk> chunks;
+        chunks.reserve(worker_count);
+        std::size_t begin = 0;
+        for (std::size_t index = 0; index < worker_count; ++index) {
+            const std::size_t end = begin + words_per_worker + (index < extra_words);
+            chunks.push_back(Chunk{begin, end, {}, {}, {}});
+            begin = end;
+        }
+
+        const auto run = [&](std::size_t index) {
+            auto& chunk = chunks[index];
+            try {
+                if (index != 0 && std::fesetenv(&environment) != 0) {
+                    chunk.error.emplace(Error{
+                        ErrorCode::backend_failure, operation,
+                        "Unable to initialize a worker's floating-point environment."
+                    });
+                    return;
+                }
+
+                // Output words belong to exactly one worker. Retain only
+                // the commands, since output identifies the accepted states.
+                auto collect = [&chunk](StateId, CommandId command) {
+                    if constexpr (report_witnesses) {
+                        chunk.commands.push_back(command);
+                    }
+                    return Result<void>::success();
+                };
+
+                auto& local = index == 0
+                    ? workspace.transition_workspace_
+                    : workspace.additional_workspaces_[index - 1];
+                auto result = scan_words<true>(
+                    target_words, candidate_words, output, chunk.begin,
+                    chunk.end, local, collect);
+                if (!result) {
+                    chunk.error.emplace(std::move(result).error());
+                }
+            } catch (...) {
+                chunk.exception = std::current_exception();
+            }
+        };
+
+        {
+            std::vector<std::jthread> workers;
+            workers.reserve(worker_count - 1);
+            for (std::size_t index = 1; index < worker_count; ++index) {
+                workers.emplace_back(run, index);
+            }
+            run(0);
+        } // Join all workers before reading their output or invoking callbacks.
+
+        const auto accepted_words = output.words();
+        for (auto& chunk : chunks) {
+            if (chunk.exception) {
+                std::rethrow_exception(chunk.exception);
+            }
+            if (chunk.error) {
+                return Result<void>::failure(std::move(*chunk.error));
+            }
+
+            if constexpr (report_witnesses) {
+                auto command = chunk.commands.begin();
+                for (std::size_t index = chunk.begin; index < chunk.end; ++index) {
+                    auto remaining = accepted_words[index];
+                    while (remaining != 0) {
+                        const StateId state{
+                            static_cast<std::uint64_t>(index) * 64u +
+                            static_cast<std::uint64_t>(std::countr_zero(remaining))
+                        };
+                        auto reported = on_witness(state, *command++);
+                        if (!reported) {
+                            return detail::predecessor_candidate_error(
+                                std::move(reported).error(), state);
+                        }
+                        remaining &= remaining - Set::Word{1};
+                    }
+                }
+            }
+        }
+        return Result<void>::success();
+    } catch (const std::bad_alloc&) {
+        return Result<void>::failure({
+            ErrorCode::resource_exhausted, operation,
+            "Unable to allocate parallel predecessor storage."
+        });
+    } catch (const std::length_error&) {
+        return Result<void>::failure({
+            ErrorCode::resource_exhausted, operation,
+            "Parallel predecessor storage exceeds container capacity."
+        });
+    } catch (const std::system_error& error) {
+        return Result<void>::failure({
+            ErrorCode::backend_failure, operation, error.what()
+        });
+    }
 }
 
 } // namespace symbolic

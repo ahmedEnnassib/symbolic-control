@@ -14,14 +14,23 @@
 #include <symbolic/discretization/box.hpp>
 #include <symbolic/models/certified_dynamics.hpp>
 #include <symbolic/reachability/derivative_bounds.hpp>
+#include <symbolic/reachability/sparse_derivative_bounds.hpp>
 
 namespace symbolic {
+
+namespace detail {
+
+template<class Provider>
+concept EnclosureDerivativeBoundsProvider =
+    DerivativeBoundsProvider<Provider> || std::same_as<Provider, SparseDerivativeBounds>;
+
+} // namespace detail
 
 /**
  * @brief Certified enclosure using point evaluation and derivative bounds.
  *
  * @tparam Evaluator Certified evaluator of the concrete dynamics.
- * @tparam BoundsProvider Provider of absolute Jacobian bounds.
+ * @tparam BoundsProvider Dense provider or immutable sparse absolute Jacobian bounds.
  *
  * Given state box B, disturbance box W, and fixed command u:
  *
@@ -53,15 +62,15 @@ namespace symbolic {
  */
 template<
     CertifiedDynamicsEvaluator Evaluator,
-    DerivativeBoundsProvider BoundsProvider>
+    detail::EnclosureDerivativeBoundsProvider BoundsProvider>
     requires std::move_constructible<typename Evaluator::Workspace>
 class BoundedDerivativeEnclosure {
 public:
     /**
      * @brief Reusable storage for one enclosure computation.
      *
-     * Holds dependency workspaces, dense derivative matrices,
-     * centers, radii, and certified point-evaluation buffers.
+     * Holds dependency workspaces, centers, radii, and derivative
+     * matrices when using a dense provider.
      *
      * Compatible with providers borrowing the same unchanged
      * evaluator and derivative-bounds provider instances.
@@ -94,7 +103,7 @@ public:
         const BoundsProvider* bounds_provider_;
 
         typename Evaluator::Workspace evaluator_workspace_;
-        typename BoundsProvider::Workspace bounds_workspace_;
+        [[no_unique_address]] typename BoundsProvider::Workspace bounds_workspace_;
 
         std::vector<Real> state_center_;
         std::vector<Real> disturbance_center_;
@@ -117,7 +126,7 @@ public:
      * Validation requires:
      * - A positive state dimension.
      * - Matching state, command, and disturbance dimensions.
-     * - Representable dense matrix element counts.
+     * - Representable matrix element counts when using dense bounds.
      *
      * Reported errors:
      * - ErrorCode::invalid_argument for a zero state dimension.
@@ -186,8 +195,8 @@ public:
     /**
      * @brief Creates reusable storage for enclosure computations.
      *
-     * Allocates centers, radii, dense derivative matrices,
-     * point-evaluation buffers, and dependency workspaces.
+     * Allocates centers, radii, dependency workspaces, and derivative
+     * matrices when using a dense provider.
      *
      * @return Compatible workspace or an Error.
      *
@@ -195,8 +204,9 @@ public:
      * container capacity limits are reported as
      * ErrorCode::resource_exhausted where possible.
      *
-     * @note Storage is O(nx * nx + nx * nw + nx + nw), in addition
-     *       to dependency workspace requirements.
+     * @note Dense storage is O(nx * nx + nx * nw + nx + nw).
+     *       With fixed sparse bounds, storage is O(nx + nw).
+     *       Both estimates exclude dependency storage.
      * @note Error construction may itself allocate and throw.
      */
     [[nodiscard]]

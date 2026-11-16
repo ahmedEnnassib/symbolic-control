@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include <symbolic/abstraction/box_successors.hpp>
@@ -59,6 +60,8 @@ public:
      *
      * @note Each concurrent query requires a separate workspace.
      * @note Returned successor views borrow this workspace.
+     * @note Retains the last certified cell bounds for the current rounding
+     *       configuration and the last decoded command.
      */
     class Workspace {
     public:
@@ -91,6 +94,10 @@ public:
         std::vector<Real> cell_lower_;
         std::vector<Real> cell_upper_;
         std::vector<Real> command_;
+
+        StateId cached_cell_{0};
+        CommandId cached_command_{0};
+        std::pair<int, unsigned> cached_cell_rounding_{};
 
         std::vector<Real> reachable_lower_;
         std::vector<Real> reachable_upper_;

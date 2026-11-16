@@ -28,7 +28,7 @@ using CommandWitness = std::optional<CommandId>;
 namespace detail {
 
 // Internal adapter for callbacks that never observe predecessor output.
-// The callback still runs synchronously when its witness is found.
+// The callback runs on the caller, possibly after a parallel scan.
 template<class Callback>
 struct WitnessWithoutOutputAccess {
     Callback callback;

@@ -95,7 +95,7 @@ inline bool valid_derivative_bounds(ConstVectorView bounds) noexcept
 
 template<
     CertifiedDynamicsEvaluator Evaluator,
-    DerivativeBoundsProvider BoundsProvider>
+    detail::EnclosureDerivativeBoundsProvider BoundsProvider>
     requires std::move_constructible<typename Evaluator::Workspace>
 BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::Workspace::Workspace(
     const Evaluator* evaluator,
@@ -109,7 +109,7 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::Workspace::Workspace(
 
 template<
     CertifiedDynamicsEvaluator Evaluator,
-    DerivativeBoundsProvider BoundsProvider>
+    detail::EnclosureDerivativeBoundsProvider BoundsProvider>
     requires std::move_constructible<typename Evaluator::Workspace>
 Result<BoundedDerivativeEnclosure<Evaluator, BoundsProvider>>
 BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::create(
@@ -140,17 +140,19 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::create(
         });
     }
 
-    constexpr std::size_t max_size =
-        std::numeric_limits<std::size_t>::max();
+    if constexpr (DerivativeBoundsProvider<BoundsProvider>) {
+        constexpr std::size_t max_size =
+            std::numeric_limits<std::size_t>::max();
 
-    if (state_size > max_size / state_size ||
-        (disturbance_size != 0 &&
-         state_size > max_size / disturbance_size)) {
-        return Output::failure({
-            ErrorCode::arithmetic_overflow,
-            "BoundedDerivativeEnclosure::create",
-            "The derivative matrices exceed the representable size."
-        });
+        if (state_size > max_size / state_size ||
+            (disturbance_size != 0 &&
+             state_size > max_size / disturbance_size)) {
+            return Output::failure({
+                ErrorCode::arithmetic_overflow,
+                "BoundedDerivativeEnclosure::create",
+                "The derivative matrices exceed the representable size."
+            });
+        }
     }
 
     return Output::success(
@@ -159,7 +161,7 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::create(
 
 template<
     CertifiedDynamicsEvaluator Evaluator,
-    DerivativeBoundsProvider BoundsProvider>
+    detail::EnclosureDerivativeBoundsProvider BoundsProvider>
     requires std::move_constructible<typename Evaluator::Workspace>
 Result<typename BoundedDerivativeEnclosure<
     Evaluator,
@@ -196,9 +198,11 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::make_workspace() const
         workspace.disturbance_center_.resize(disturbance_size);
         workspace.state_radius_.resize(state_size);
         workspace.disturbance_radius_.resize(disturbance_size);
-        workspace.state_derivative_bounds_.resize(state_size * state_size);
-        workspace.disturbance_derivative_bounds_.resize(
-            state_size * disturbance_size);
+        if constexpr (DerivativeBoundsProvider<BoundsProvider>) {
+            workspace.state_derivative_bounds_.resize(state_size * state_size);
+            workspace.disturbance_derivative_bounds_.resize(
+                state_size * disturbance_size);
+        }
         return Output::success(std::move(workspace));
     } catch (const std::bad_alloc&) {
         return Output::failure({
@@ -217,7 +221,7 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::make_workspace() const
 
 template<
     CertifiedDynamicsEvaluator Evaluator,
-    DerivativeBoundsProvider BoundsProvider>
+    detail::EnclosureDerivativeBoundsProvider BoundsProvider>
     requires std::move_constructible<typename Evaluator::Workspace>
 Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
     BoxView state_box,
@@ -262,29 +266,31 @@ Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
         workspace.disturbance_center_,
         workspace.disturbance_radius_);
 
-    Result<void> derivative_bounds = bounds_provider_->bound(
-        state_box,
-        command,
-        disturbance_box,
-        MutableDerivativeBoundsView{
-            workspace.state_derivative_bounds_,
-            workspace.disturbance_derivative_bounds_
-        },
-        workspace.bounds_workspace_);
+    if constexpr (DerivativeBoundsProvider<BoundsProvider>) {
+        Result<void> derivative_bounds = bounds_provider_->bound(
+            state_box,
+            command,
+            disturbance_box,
+            MutableDerivativeBoundsView{
+                workspace.state_derivative_bounds_,
+                workspace.disturbance_derivative_bounds_
+            },
+            workspace.bounds_workspace_);
 
-    if (!derivative_bounds) {
-        return derivative_bounds;
-    }
+        if (!derivative_bounds) {
+            return derivative_bounds;
+        }
 
-    if (!detail::valid_derivative_bounds(
-            workspace.state_derivative_bounds_) ||
-        !detail::valid_derivative_bounds(
-            workspace.disturbance_derivative_bounds_)) {
-        return Result<void>::failure({
-            ErrorCode::internal_invariant_violation,
-            "BoundedDerivativeEnclosure::enclose",
-            "Derivative bounds must be finite and nonnegative."
-        });
+        if (!detail::valid_derivative_bounds(
+                workspace.state_derivative_bounds_) ||
+            !detail::valid_derivative_bounds(
+                workspace.disturbance_derivative_bounds_)) {
+            return Result<void>::failure({
+                ErrorCode::internal_invariant_violation,
+                "BoundedDerivativeEnclosure::enclose",
+                "Derivative bounds must be finite and nonnegative."
+            });
+        }
     }
 
     Result<void> center_image = evaluator_->evaluate_enclosed(
@@ -312,19 +318,31 @@ Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
     for (std::size_t i = 0; i < state_size; ++i) {
         Real radius = 0;
 
-        for (std::size_t j = 0; j < state_size; ++j) {
-            radius = detail::add_radius_contribution(
-                radius,
-                workspace.state_derivative_bounds_[i * state_size + j],
-                workspace.state_radius_[j]);
-        }
+        if constexpr (std::same_as<BoundsProvider, SparseDerivativeBounds>) {
+            const auto row = bounds_provider_->row(i);
+            for (std::size_t entry = 0; entry < row.columns.size(); ++entry) {
+                const auto column = row.columns[entry];
+                const Real coordinate_radius = column < state_size
+                    ? workspace.state_radius_[column]
+                    : workspace.disturbance_radius_[column - state_size];
+                radius = detail::add_radius_contribution(
+                    radius, row.magnitudes[entry], coordinate_radius);
+            }
+        } else {
+            for (std::size_t j = 0; j < state_size; ++j) {
+                radius = detail::add_radius_contribution(
+                    radius,
+                    workspace.state_derivative_bounds_[i * state_size + j],
+                    workspace.state_radius_[j]);
+            }
 
-        for (std::size_t k = 0; k < disturbance_size; ++k) {
-            radius = detail::add_radius_contribution(
-                radius,
-                workspace.disturbance_derivative_bounds_[
-                    i * disturbance_size + k],
-                workspace.disturbance_radius_[k]);
+            for (std::size_t k = 0; k < disturbance_size; ++k) {
+                radius = detail::add_radius_contribution(
+                    radius,
+                    workspace.disturbance_derivative_bounds_[
+                        i * disturbance_size + k],
+                    workspace.disturbance_radius_[k]);
+            }
         }
 
         if (!std::isfinite(radius)) {

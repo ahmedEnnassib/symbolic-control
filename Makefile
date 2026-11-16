@@ -8,6 +8,7 @@ AR := ar
 OPT_LEVEL ?= 2
 LTO ?= 0
 NATIVE ?= 0
+THREAD_FLAGS ?= -pthread
 
 CPPFLAGS ?=
 CXXFLAGS ?= -O$(OPT_LEVEL) -g -Wall -Wextra -Wpedantic
@@ -64,21 +65,21 @@ $(LIBRARY): $(LIB_OBJECTS)
 
 $(OBJ_DIR)/%.o: %.cpp Makefile
 	mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) $(PERFORMANCE_FLAGS) -std=c++20 -MMD -MP -c $< -o $@
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) $(PERFORMANCE_FLAGS) $(THREAD_FLAGS) -std=c++20 -MMD -MP -c $< -o $@
 
 # Include each application's helper sources.
 define APP_RULE
 APP_OBJECTS += $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(call rwildcard,apps/$(1)/,*.cpp))
 $(BIN_DIR)/$(1): $(patsubst %.cpp,$(OBJ_DIR)/%.o,$(call rwildcard,apps/$(1)/,*.cpp)) $(LIBRARY)
 	mkdir -p $$(@D)
-	$(CXX) $(CXXFLAGS) $(PERFORMANCE_FLAGS) $(LDFLAGS) $$^ $(LDLIBS) -o $$@
+	$(CXX) $(CXXFLAGS) $(PERFORMANCE_FLAGS) $(THREAD_FLAGS) $(LDFLAGS) $$^ $(LDLIBS) -o $$@
 endef
 
 $(foreach app,$(APPS),$(eval $(call APP_RULE,$(app))))
 
 $(CHECK_EXECUTABLES): $(BIN_DIR)/checks/%: $(OBJ_DIR)/tests/%.o $(LIBRARY)
 	mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $(PERFORMANCE_FLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(PERFORMANCE_FLAGS) $(THREAD_FLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 -include $(LIB_OBJECTS:.o=.d) $(APP_OBJECTS:.o=.d) $(CHECK_OBJECTS:.o=.d)
 

@@ -145,7 +145,7 @@ struct AffineModel {
     }
 };
 
-static_assert(SuccessorProvider<BoxSuccessorCursor<MonotoneEnclosure<AffineModel>>>);
+static_assert(RangeSuccessorProvider<BoxSuccessorCursor<MonotoneEnclosure<AffineModel>>>);
 
 void check_affine_enclosures() {
     const std::array<Real, 2> state_lower{-1, 2}, state_upper{2, 6};
@@ -175,6 +175,37 @@ void check_affine_enclosures() {
     value(bounded.enclose(state, command, disturbance, output, bounded_workspace));
     check(lower[0] <= -15.5 && upper[0] >= 7.5 && lower[1] <= 1.5 && upper[1] >= 5.5,
           "Bounded derivative enclosure missed an exact affine extremum");
+
+    const auto dense_lower = lower, dense_upper = upper;
+    constexpr std::array<std::size_t, 3> offsets{0, 3, 4};
+    constexpr std::array<std::size_t, 4> columns{0, 1, 2, 1};
+    constexpr std::array<Real, 4> magnitudes{1, 2, 3, 1};
+    const auto sparse = value(SparseDerivativeBounds::create(
+        2, 1, 1, offsets, columns, magnitudes));
+    const auto sparse_enclosure =
+        value(BoundedDerivativeEnclosure<AffineModel, SparseDerivativeBounds>::create(mixed, sparse));
+    auto sparse_workspace = value(sparse_enclosure.make_workspace());
+    value(sparse_enclosure.enclose(state, command, disturbance, output, sparse_workspace));
+    check(lower == dense_lower && upper == dense_upper,
+          "Sparse traversal changed the certified arithmetic result");
+
+    const auto duplicate = SparseDerivativeBounds::create(
+        2, 1, 1, offsets, std::array<std::size_t, 4>{0, 1, 1, 1}, magnitudes);
+    check(!duplicate && duplicate.error().code == ErrorCode::invalid_argument,
+          "Duplicate sparse indices were accepted");
+    const auto out_of_range = SparseDerivativeBounds::create(
+        2, 1, 1, offsets, std::array<std::size_t, 4>{0, 1, 3, 1}, magnitudes);
+    check(!out_of_range && out_of_range.error().code == ErrorCode::invalid_argument,
+          "Out-of-range sparse column was accepted");
+    const auto bad_offsets = SparseDerivativeBounds::create(
+        2, 1, 1, std::array<std::size_t, 3>{0, 5, 4}, columns, magnitudes);
+    check(!bad_offsets && bad_offsets.error().code == ErrorCode::invalid_argument,
+          "Decreasing sparse offsets were accepted");
+    const auto bad_magnitude = SparseDerivativeBounds::create(
+        2, 1, 1, offsets, columns,
+        std::array<Real, 4>{1, 2, 3, std::numeric_limits<Real>::infinity()});
+    check(!bad_magnitude && bad_magnitude.error().code == ErrorCode::invalid_bounds,
+          "A nonfinite sparse bound was accepted");
 }
 
 struct ConstantModel {
@@ -213,6 +244,15 @@ void check_zero_contributions() {
     value(bounded.enclose({hi, hi}, {}, {}, {lower, upper}, workspace));
     check(lower[0] == maximum && upper[0] == maximum,
           "A singleton received a fictitious radius");
+
+    const auto sparse = value(SparseDerivativeBounds::create(
+        1, 0, 0, std::array<std::size_t, 2>{0, 0}, {}, {}));
+    const auto enclosure = value(
+        BoundedDerivativeEnclosure<ConstantModel, SparseDerivativeBounds>::create(model, sparse));
+    auto sparse_workspace = value(enclosure.make_workspace());
+    value(enclosure.enclose({lo, hi}, {}, {}, {lower, upper}, sparse_workspace));
+    check(lower[0] == maximum && upper[0] == maximum,
+          "An empty sparse row contributed a fictitious radius");
 }
 
 } // namespace
