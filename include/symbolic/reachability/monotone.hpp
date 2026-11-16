@@ -82,19 +82,16 @@ public:
         Workspace(
             const Evaluator* evaluator,
             typename Evaluator::Workspace evaluator_workspace,
-            std::vector<Real> lower,
-            std::vector<Real> upper)
+            std::vector<Real> scratch)
             : evaluator_(evaluator),
               evaluator_workspace_(std::move(evaluator_workspace)),
-              lower_(std::move(lower)),
-              upper_(std::move(upper)) {}
+              scratch_(std::move(scratch)) {}
 
         const Evaluator* evaluator_;
         typename Evaluator::Workspace evaluator_workspace_;
 
-        // Reused for both certified corner evaluations.
-        std::vector<Real> lower_;
-        std::vector<Real> upper_;
+        // Holds the endpoint that is discarded at each corner.
+        std::vector<Real> scratch_;
     };
 
     /**
@@ -153,7 +150,7 @@ public:
      *
      * @return Compatible workspace or an Error.
      *
-     * Creates the evaluator's workspace and two state-sized buffers.
+     * Creates the evaluator's workspace and a state-sized scratch buffer.
      * Evaluator errors are propagated. Storage allocation failures
      * are reported as ErrorCode::resource_exhausted where possible.
      *
@@ -215,3 +212,5 @@ private:
 };
 
 }
+
+#include <symbolic/reachability/monotone.tpp>

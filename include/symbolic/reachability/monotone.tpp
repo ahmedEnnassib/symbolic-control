@@ -8,8 +8,8 @@
 
 #pragma once
 
-#include <algorithm>
-#include <cmath>
+#include <symbolic/reachability/monotone.hpp>
+
 #include <cstddef>
 #include <new>
 #include <stdexcept>
@@ -36,14 +36,10 @@ MonotoneEnclosure<Evaluator>::make_workspace() const
                 std::move(evaluator_workspace).error());
         }
 
-        std::vector<Real> lower(state_dimension());
-        std::vector<Real> upper(state_dimension());
-
         return Output::success(Workspace{
             evaluator_,
             std::move(evaluator_workspace).value(),
-            std::move(lower),
-            std::move(upper)
+            std::vector<Real>(state_dimension())
         });
     } catch (const std::bad_alloc&) {
         return Output::failure({
@@ -86,8 +82,7 @@ Result<void> MonotoneEnclosure<Evaluator>::enclose(
     // A moved-from workspace keeps its evaluator pointer but loses its
     // buffers, so the pointer comparison alone would not detect it.
     if (workspace.evaluator_ != evaluator_ ||
-        workspace.lower_.size() != state_size ||
-        workspace.upper_.size() != state_size) {
+        workspace.scratch_.size() != state_size) {
         return Result<void>::failure({
             ErrorCode::incompatible_configuration,
             "MonotoneEnclosure::enclose",
@@ -95,52 +90,48 @@ Result<void> MonotoneEnclosure<Evaluator>::enclose(
         });
     }
 
-    const MutableBoxView corner{workspace.lower_, workspace.upper_};
+    const auto malformed_corner = [] {
+        return Result<void>::failure({
+            ErrorCode::numerical_failure,
+            "MonotoneEnclosure::enclose",
+            "An evaluator corner result is not a finite, ordered enclosure."
+        });
+    };
 
+    const MutableBoxView lowest_corner{output.lower, workspace.scratch_};
     Result<void> lowest = evaluator_->evaluate_enclosed(
         state_box.lower,
         command,
         disturbance_box.lower,
-        corner,
+        lowest_corner,
         workspace.evaluator_workspace_);
 
     if (!lowest) {
         return lowest;
     }
+    if (!detail::valid_enclosed_box(lowest_corner.as_const())) {
+        return malformed_corner();
+    }
 
-    std::copy(
-        workspace.lower_.begin(),
-        workspace.lower_.end(),
-        output.lower.begin());
-
+    const MutableBoxView highest_corner{workspace.scratch_, output.upper};
     Result<void> highest = evaluator_->evaluate_enclosed(
         state_box.upper,
         command,
         disturbance_box.upper,
-        corner,
+        highest_corner,
         workspace.evaluator_workspace_);
 
     if (!highest) {
         return highest;
     }
-
-    std::copy(
-        workspace.upper_.begin(),
-        workspace.upper_.end(),
-        output.upper.begin());
+    if (!detail::valid_enclosed_box(highest_corner.as_const())) {
+        return malformed_corner();
+    }
 
     // Reversed bounds here mean the dynamics are not monotone as declared
     // or the evaluator is faulty. Ordered bounds do not prove monotonicity.
-    for (std::size_t i = 0; i < state_size; ++i) {
-        if (!std::isfinite(output.lower[i]) ||
-            !std::isfinite(output.upper[i]) ||
-            output.lower[i] > output.upper[i]) {
-            return Result<void>::failure({
-                ErrorCode::numerical_failure,
-                "MonotoneEnclosure::enclose",
-                "Corner results do not form a finite, ordered enclosure."
-            });
-        }
+    if (!bounds_ordered(output.lower, output.upper)) {
+        return malformed_corner();
     }
 
     return Result<void>::success();

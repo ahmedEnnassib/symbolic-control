@@ -34,6 +34,7 @@ struct EnclosureDimensions {
  *
  * Reports, in this order:
  * - ErrorCode::dimension_mismatch for incorrect buffer dimensions.
+ * - ErrorCode::numerical_failure when gradual underflow is unavailable.
  * - ErrorCode::invalid_argument for nonfinite input values.
  * - ErrorCode::invalid_bounds for reversed input bounds.
  *
@@ -65,6 +66,13 @@ inline Result<void> validate_enclosure_request(
         });
     }
 
+    if (!has_gradual_underflow()) {
+        return Result<void>::failure({
+            ErrorCode::numerical_failure, operation,
+            "Certified arithmetic requires gradual underflow."
+        });
+    }
+
     if (!all_finite(state_box.lower) ||
         !all_finite(state_box.upper) ||
         !all_finite(command) ||
@@ -87,6 +95,19 @@ inline Result<void> validate_enclosure_request(
     }
 
     return Result<void>::success();
+}
+
+/** @brief Validates both endpoints returned by a certified evaluator. */
+[[nodiscard]]
+inline bool valid_enclosed_box(BoxView box) noexcept
+{
+    for (std::size_t i = 0; i < box.lower.size(); ++i) {
+        if (!std::isfinite(box.lower[i]) || !std::isfinite(box.upper[i])
+            || box.lower[i] > box.upper[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace symbolic::detail

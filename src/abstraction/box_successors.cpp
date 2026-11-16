@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include <symbolic/core/certified_numerics.hpp>
 
@@ -33,9 +34,11 @@ namespace {
 /** @brief Returns a lower bound on t(value). */
 Real position_lower_bound(const GridAxis& axis, Real value) noexcept
 {
-    const Real scaled = mul_down(
-        sub_down(value, axis.lower),
-        axis.subdivisions);
+    const Real offset = sub_down(value, axis.lower);
+    if (!std::isfinite(offset)) {
+        return -std::numeric_limits<Real>::infinity();
+    }
+    const Real scaled = mul_down(offset, axis.subdivisions);
 
     // Dividing by the largest width minimizes a nonnegative numerator;
     // a negative numerator is minimized by the smallest width.
@@ -43,20 +46,28 @@ Real position_lower_bound(const GridAxis& axis, Real value) noexcept
         ? sub_up(axis.upper, axis.lower)
         : sub_down(axis.upper, axis.lower);
 
+    if (!std::isfinite(scaled) || !std::isfinite(width) || width <= 0) {
+        return -std::numeric_limits<Real>::infinity();
+    }
     return div_down(scaled, width);
 }
 
 /** @brief Returns an upper bound on t(value). */
 Real position_upper_bound(const GridAxis& axis, Real value) noexcept
 {
-    const Real scaled = mul_up(
-        sub_up(value, axis.lower),
-        axis.subdivisions);
+    const Real offset = sub_up(value, axis.lower);
+    if (!std::isfinite(offset)) {
+        return std::numeric_limits<Real>::infinity();
+    }
+    const Real scaled = mul_up(offset, axis.subdivisions);
 
     const Real width = scaled >= 0
         ? sub_down(axis.upper, axis.lower)
         : sub_up(axis.upper, axis.lower);
 
+    if (!std::isfinite(scaled) || !std::isfinite(width) || width <= 0) {
+        return std::numeric_limits<Real>::infinity();
+    }
     return div_up(scaled, width);
 }
 
@@ -95,14 +106,17 @@ AxisSuccessors map_nonperiodic_axis(
         return AxisSuccessors{};
     }
 
-    const Real low = position_lower_bound(axis, lower);
-    const Real high = position_upper_bound(axis, upper);
+    // A clipped endpoint has a known cell position without arithmetic.
+    const Real low = lower <= axis.lower ? Real{0} : position_lower_bound(axis, lower);
+    const Real high = upper >= axis.upper ? static_cast<Real>(axis.subdivisions)
+                                         : position_upper_bound(axis, upper);
+    if (!(low <= high)) {
+        return all_cells(axis);
+    }
 
     // Enclosures are not clipped, so these positions can lie far outside the
     // axis, or be infinite after overflow. Clamp while still floating point:
     // converting an out-of-range double to an integer is undefined behavior.
-    // They cannot be NaN: the box meets the axis, which fixes the sign of
-    // each numerator so that 0 / 0 and infinity / infinity cannot arise.
     const Real final_cell = axis.subdivisions - 1;
 
     return single_interval(
@@ -131,7 +145,7 @@ AxisSuccessors map_periodic_axis(
     // only below this magnitude. The comparison also rejects NaN.
     constexpr Real exact_integer_limit = 0x1p52;
 
-    if (!(std::fabs(low) < exact_integer_limit &&
+    if (!(low <= high && std::fabs(low) < exact_integer_limit &&
           std::fabs(high) < exact_integer_limit)) {
         return all_cells(axis);
     }
@@ -146,8 +160,8 @@ AxisSuccessors map_periodic_axis(
     }
 
     // The % operator keeps the sign of its left operand.
-    const std::int64_t start =
-        (first % subdivisions + subdivisions) % subdivisions;
+    const std::int64_t remainder = first % subdivisions;
+    const std::int64_t start = remainder < 0 ? remainder + subdivisions : remainder;
 
     const std::int64_t end = start + count - 1;
 
@@ -189,6 +203,14 @@ Result<BoxSuccessorsView> BoxSuccessorMapper::map(
             ErrorCode::dimension_mismatch,
             "BoxSuccessorMapper::map",
             "The box or output size does not match the grid dimension."
+        });
+    }
+
+    if (!has_gradual_underflow()) {
+        return Output::failure({
+            ErrorCode::numerical_failure,
+            "BoxSuccessorMapper::map",
+            "Certified arithmetic requires gradual underflow."
         });
     }
 

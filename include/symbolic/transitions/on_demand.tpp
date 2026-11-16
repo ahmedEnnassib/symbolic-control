@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <symbolic/transitions/on_demand.hpp>
+
 #include <cstddef>
 #include <functional>
 #include <new>
@@ -100,6 +102,14 @@ OnDemandTransitions<EnclosureProvider>::create(
             ErrorCode::dimension_mismatch,
             "OnDemandTransitions::create",
             "The grid, commands, disturbance box, and enclosure disagree."
+        });
+    }
+
+    if (!has_gradual_underflow()) {
+        return Output::failure({
+            ErrorCode::numerical_failure,
+            "OnDemandTransitions::create",
+            "Certified arithmetic requires gradual underflow."
         });
     }
 
@@ -242,6 +252,14 @@ Result<BoxSuccessorsView> OnDemandTransitions<EnclosureProvider>::successors(
     }
 
     const MutableBoxView cell{workspace.cell_lower_, workspace.cell_upper_};
+
+    if (!has_gradual_underflow()) {
+        return Output::failure({
+            ErrorCode::numerical_failure,
+            "OnDemandTransitions::successors",
+            "Certified arithmetic requires gradual underflow."
+        });
+    }
 
     Result<void> bounds = grid_->cell_bounds(state, cell);
 

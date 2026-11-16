@@ -8,7 +8,8 @@
 
 #pragma once
 
-#include <algorithm>
+#include <symbolic/transitions/box_successor_cursor.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -89,6 +90,15 @@ BoxSuccessorCursor<EnclosureProvider>::make_workspace() const
         workspace.axes_.resize(dimension);
         workspace.coordinates_.resize(dimension);
         workspace.interval_indices_.resize(dimension);
+        workspace.strides_.resize(dimension);
+
+        std::uint64_t stride = 1;
+        const auto grid_axes = transitions_->grid().axes();
+        for (std::size_t i = 0; i < dimension; ++i) {
+            workspace.strides_[i] = stride;
+            // Grid construction has checked the entire positive product.
+            stride *= grid_axes[i].subdivisions;
+        }
 
         return Output::success(std::move(workspace));
     } catch (const std::bad_alloc&) {
@@ -141,34 +151,33 @@ Result<void> BoxSuccessorCursor<EnclosureProvider>::start(
 
     const BoxSuccessorsView& view = successors.value();
 
-    bool well_formed =
-        &view.grid == &grid && view.axes.size() == dimension;
-
-    for (std::size_t i = 0; well_formed && i < dimension; ++i) {
-        well_formed =
-            detail::valid_axis_successors(view.axes[i], grid.axes()[i]);
-    }
-
-    if (!well_formed) {
+    const auto malformed_ranges = [] {
         return Result<void>::failure({
             ErrorCode::internal_invariant_violation,
             "BoxSuccessorCursor::start",
             "The transition provider returned malformed axis ranges."
         });
+    };
+    if (&view.grid != &grid || view.axes.size() != dimension) {
+        return malformed_ranges();
     }
 
-    std::copy(view.axes.begin(), view.axes.end(), workspace.axes_.begin());
-
-    // Ordinary successors are a Cartesian product, so one empty axis
-    // leaves none at all.
     bool ordinary = true;
+    StateId first{1};
+    const auto grid_axes = grid.axes();
 
     for (std::size_t i = 0; i < dimension; ++i) {
-        const AxisSuccessors& axis = workspace.axes_[i];
+        const AxisSuccessors& axis = view.axes[i];
+        if (!detail::valid_axis_successors(axis, grid_axes[i])) {
+            return malformed_ranges();
+        }
 
-        ordinary = ordinary && axis.count > 0;
-        workspace.coordinates_[i] = axis.intervals[0].first;
+        workspace.axes_[i] = axis;
+        ordinary = ordinary && axis.count != 0;
+        const CellIndex coordinate = axis.count == 0 ? 0 : axis.intervals[0].first;
+        workspace.coordinates_[i] = coordinate;
         workspace.interval_indices_[i] = 0;
+        first.value += static_cast<std::uint64_t>(coordinate) * workspace.strides_[i];
     }
 
     if (!ordinary && !view.includes_outside) {
@@ -179,6 +188,7 @@ Result<void> BoxSuccessorCursor<EnclosureProvider>::start(
         });
     }
 
+    workspace.next_state_ = first;
     workspace.outside_pending_ = view.includes_outside;
     workspace.ordinary_pending_ = ordinary;
     workspace.query_valid_ = true;
@@ -222,45 +232,36 @@ Result<std::optional<StateId>> BoxSuccessorCursor<EnclosureProvider>::next(
         return Output::success(std::nullopt);
     }
 
-    Result<StateId> encoded = grid.encode(workspace.coordinates_);
-
-    if (!encoded) {
-        workspace.query_valid_ = false;
-
-        return Output::failure({
-            ErrorCode::internal_invariant_violation,
-            "BoxSuccessorCursor::next",
-            "Cursor coordinates do not encode a valid state: " +
-                encoded.error().message
-        });
-    }
-
-    // Advance like an odometer with the first coordinate varying fastest,
-    // treating each axis's sorted intervals as one sequence of digits.
-    // Identifiers then come out in strictly increasing order.
-    bool advanced = false;
-
-    for (std::size_t i = 0; i < dimension && !advanced; ++i) {
+    const StateId result = workspace.next_state_;
+    // Change one coordinate at a time. Each intermediate identifier is a
+    // valid mixed-radix combination of in-range coordinates.
+    for (std::size_t i = 0; i < dimension; ++i) {
         const AxisSuccessors& axis = workspace.axes_[i];
         CellIndex& coordinate = workspace.coordinates_[i];
         std::uint8_t& interval = workspace.interval_indices_[i];
+        const std::uint64_t stride = workspace.strides_[i];
 
         if (coordinate < axis.intervals[interval].last) {
             ++coordinate;
-            advanced = true;
-        } else if (interval + 1 < axis.count) {
+            workspace.next_state_.value += stride;
+            return Output::success(result);
+        }
+
+        const CellIndex previous = coordinate;
+        if (interval + 1 < axis.count) {
             ++interval;
             coordinate = axis.intervals[interval].first;
-            advanced = true;
-        } else {
-            interval = 0;
-            coordinate = axis.intervals[0].first;
+            workspace.next_state_.value += static_cast<std::uint64_t>(coordinate - previous) * stride;
+            return Output::success(result);
         }
+
+        interval = 0;
+        coordinate = axis.intervals[0].first;
+        workspace.next_state_.value -= static_cast<std::uint64_t>(previous - coordinate) * stride;
     }
 
-    workspace.ordinary_pending_ = advanced;
-
-    return Output::success(encoded.value());
+    workspace.ordinary_pending_ = false;
+    return Output::success(result);
 }
 
 } // namespace symbolic

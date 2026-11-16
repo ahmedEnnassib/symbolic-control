@@ -105,13 +105,6 @@ public:
         // Dense row-major matrices.
         std::vector<Real> state_derivative_bounds_;
         std::vector<Real> disturbance_derivative_bounds_;
-
-        // Certified enclosure of the center evaluation.
-        std::vector<Real> center_lower_;
-        std::vector<Real> center_upper_;
-
-        // Conservative upper bound on Dx * rx + Dw * rw.
-        std::vector<Real> image_radius_;
     };
 
     /**
@@ -278,3 +271,5 @@ private:
 };
 
 } // namespace symbolic
+
+#include <symbolic/reachability/bounded_derivative.tpp>

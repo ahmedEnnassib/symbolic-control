@@ -232,3 +232,5 @@ private:
 };
 
 } // namespace symbolic
+
+#include <symbolic/transitions/on_demand.tpp>

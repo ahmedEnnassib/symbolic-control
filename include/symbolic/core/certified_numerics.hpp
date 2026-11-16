@@ -13,12 +13,16 @@
 #include <cstddef>
 #include <limits>
 
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#include <xmmintrin.h>
+#endif
+
 #include <symbolic/core/views.hpp>
 
-// -ffast-math assumes that NaN and infinity never occur and removes the
-// checks below, so certified results cannot be produced under it.
-#ifdef __FAST_MATH__
-#error "Certified numerics are incompatible with -ffast-math and -Ofast."
+// The proof needs a correctly rounded operation and working finite checks.
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0) || \
+    defined(__ASSOCIATIVE_MATH__) || defined(__RECIPROCAL_MATH__)
+#error "Certified numerics require IEEE arithmetic without unsafe math optimizations."
 #endif
 
 namespace symbolic {
@@ -30,6 +34,28 @@ static_assert(
 static_assert(
     FLT_EVAL_METHOD == 0,
     "Certified numerics require evaluation in the declared type.");
+
+/** @brief Checks that the calling thread computes with gradual underflow. */
+[[nodiscard]]
+inline bool has_gradual_underflow() noexcept
+{
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    constexpr unsigned flush_to_zero = 1u << 15;
+    constexpr unsigned denormals_are_zero = 1u << 6;
+    return (_mm_getcsr() & (flush_to_zero | denormals_are_zero)) == 0;
+#else
+    // Volatile inputs require the operations to use the runtime environment.
+    // The first product is tiny and inexact. The second is normal only if
+    // the subnormal operand is honored.
+    constexpr Real normal = std::numeric_limits<Real>::min();
+    constexpr Real subnormal = std::numeric_limits<Real>::denorm_min();
+    const volatile Real minimum_normal = normal;
+    const volatile Real minimum_subnormal = subnormal;
+    const volatile Real fraction = Real{0.1};
+    return minimum_normal * fraction > Real{0}
+        && minimum_subnormal * (normal / subnormal) == normal;
+#endif
+}
 
 /**
  * @name Outward-rounded arithmetic
@@ -50,15 +76,16 @@ static_assert(
  * The bound may be one step looser than necessary, even when the
  * operation was exact. This is deliberate: the proof stays one line.
  *
- * @pre Operands are finite, and divisors are nonzero.
+ * @pre Operands are finite, divisors are nonzero, and the calling thread
+ *      uses IEEE arithmetic with gradual underflow.
  *
  * @note Results can be infinite after overflow, so callers must check
  *       finiteness before using a result as a certified bound. Stepping
  *       toward zero from an infinite result yields the largest finite
  *       value, which remains a valid bound.
  * @note Underflow needs no special handling: the step leaves zero.
- * @note Independent of the rounding mode and of any floating-point
- *       environment state, so these functions are safe in parallel code.
+ * @note The bounds hold in each IEEE rounding direction. These functions
+ *       do not change the rounding mode or the underflow configuration.
  */
 ///@{
 

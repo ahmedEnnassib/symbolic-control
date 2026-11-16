@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <symbolic/reachability/bounded_derivative.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -45,6 +47,12 @@ inline void center_and_radius(
     VectorView radius) noexcept
 {
     for (std::size_t i = 0; i < center.size(); ++i) {
+        if (box.lower[i] == box.upper[i]) {
+            center[i] = box.lower[i];
+            radius[i] = 0;
+            continue;
+        }
+
         // std::midpoint cannot overflow, unlike (lower + upper) / 2.
         center[i] = std::midpoint(box.lower[i], box.upper[i]);
 
@@ -52,6 +60,22 @@ inline void center_and_radius(
             sub_up(center[i], box.lower[i]),
             sub_up(box.upper[i], center[i]));
     }
+}
+
+/** @brief Adds a nonnegative derivative contribution with outward rounding. */
+[[nodiscard]]
+inline Real add_radius_contribution(Real sum, Real bound, Real radius) noexcept
+{
+    // A zero derivative certifies independence even when the computed
+    // radius rounded to infinity. A singleton operand also contributes zero.
+    if (bound == 0 || radius == 0) {
+        return sum;
+    }
+
+    // The operands and sums are nonnegative. A positive product or sum
+    // that overflows stays infinite and is rejected before forming endpoints.
+    const Real contribution = step_up(bound * radius);
+    return sum == 0 ? contribution : step_up(sum + contribution);
 }
 
 /** @brief Returns whether every entry is a valid absolute derivative bound. */
@@ -175,10 +199,6 @@ BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::make_workspace() const
         workspace.state_derivative_bounds_.resize(state_size * state_size);
         workspace.disturbance_derivative_bounds_.resize(
             state_size * disturbance_size);
-        workspace.center_lower_.resize(state_size);
-        workspace.center_upper_.resize(state_size);
-        workspace.image_radius_.resize(state_size);
-
         return Output::success(std::move(workspace));
     } catch (const std::bad_alloc&) {
         return Output::failure({
@@ -224,7 +244,7 @@ Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
     // A moved-from workspace keeps its pointers but loses its buffers.
     if (workspace.evaluator_ != evaluator_ ||
         workspace.bounds_provider_ != bounds_provider_ ||
-        workspace.image_radius_.size() != state_size) {
+        workspace.state_center_.size() != state_size) {
         return Result<void>::failure({
             ErrorCode::incompatible_configuration,
             "BoundedDerivativeEnclosure::enclose",
@@ -271,16 +291,14 @@ Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
         workspace.state_center_,
         command,
         workspace.disturbance_center_,
-        MutableBoxView{workspace.center_lower_, workspace.center_upper_},
+        output,
         workspace.evaluator_workspace_);
 
     if (!center_image) {
         return center_image;
     }
 
-    if (!all_finite(workspace.center_lower_) ||
-        !all_finite(workspace.center_upper_) ||
-        !bounds_ordered(workspace.center_lower_, workspace.center_upper_)) {
+    if (!detail::valid_enclosed_box(output.as_const())) {
         return Result<void>::failure({
             ErrorCode::internal_invariant_violation,
             "BoundedDerivativeEnclosure::enclose",
@@ -290,35 +308,38 @@ Result<void> BoundedDerivativeEnclosure<Evaluator, BoundsProvider>::enclose(
 
     // Row i of Dx * rx + Dw * rw. Every term is nonnegative, so rounding
     // each product and each sum upward bounds the exact row sum from above.
-    // An overflowed radius yields infinity or NaN here, and the finiteness
-    // check below turns either into a failure.
+    // The radius of a zero contribution is exact, so it is left unchanged.
     for (std::size_t i = 0; i < state_size; ++i) {
         Real radius = 0;
 
         for (std::size_t j = 0; j < state_size; ++j) {
-            radius = add_up(radius, mul_up(
+            radius = detail::add_radius_contribution(
+                radius,
                 workspace.state_derivative_bounds_[i * state_size + j],
-                workspace.state_radius_[j]));
+                workspace.state_radius_[j]);
         }
 
         for (std::size_t k = 0; k < disturbance_size; ++k) {
-            radius = add_up(radius, mul_up(
+            radius = detail::add_radius_contribution(
+                radius,
                 workspace.disturbance_derivative_bounds_[
                     i * disturbance_size + k],
-                workspace.disturbance_radius_[k]));
+                workspace.disturbance_radius_[k]);
         }
 
-        workspace.image_radius_[i] = radius;
-    }
+        if (!std::isfinite(radius)) {
+            return Result<void>::failure({
+                ErrorCode::numerical_failure,
+                "BoundedDerivativeEnclosure::enclose",
+                "The enclosure exceeds the representable range."
+            });
+        }
+        if (radius == 0) {
+            continue;
+        }
 
-    for (std::size_t i = 0; i < state_size; ++i) {
-        output.lower[i] = sub_down(
-            workspace.center_lower_[i],
-            workspace.image_radius_[i]);
-
-        output.upper[i] = add_up(
-            workspace.center_upper_[i],
-            workspace.image_radius_[i]);
+        output.lower[i] = sub_down(output.lower[i], radius);
+        output.upper[i] = add_up(output.upper[i], radius);
 
         if (!std::isfinite(output.lower[i]) ||
             !std::isfinite(output.upper[i])) {

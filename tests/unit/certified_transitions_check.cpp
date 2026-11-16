@@ -1,0 +1,231 @@
+#include <symbolic/abstraction/box_successors.hpp>
+#include <symbolic/reachability/bounded_derivative.hpp>
+#include <symbolic/reachability/monotone.hpp>
+#include <symbolic/transitions/box_successor_cursor.hpp>
+
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+
+using namespace symbolic;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<class T>
+T value(Result<T> result) {
+    if (!result) {
+        throw std::runtime_error(result.error().operation + " " + result.error().message);
+    }
+    return std::move(result).value();
+}
+
+bool contains(const AxisSuccessors& axis, CellIndex cell) {
+    for (std::size_t index = 0; index < axis.count; ++index) {
+        const auto interval = axis.intervals.at(index);
+        if (interval.first <= cell && cell <= interval.last) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void check_box_mapper() {
+    constexpr int grid_lower = -8;
+    constexpr int grid_upper = 8;
+    constexpr int width = grid_upper - grid_lower;
+    for (const bool periodic : {false, true}) {
+        for (const int divisions : {1, 2, 4, 10, 17}) {
+            const auto grid = value(UniformGrid::create(std::array{
+                GridAxis{-2, 2, static_cast<std::uint32_t>(divisions), periodic}
+            }));
+            const BoxSuccessorMapper mapper(grid);
+            std::array<AxisSuccessors, 1> axes;
+            for (int lower = -25; lower <= 25; ++lower) {
+                for (int upper = lower; upper <= 25; ++upper) {
+                    const std::array<Real, 1> lo{lower / 4.0};
+                    const std::array<Real, 1> hi{upper / 4.0};
+                    const auto view = value(mapper.map({lo, hi}, axes));
+                    check(view.includes_outside ==
+                              (!periodic && (lower < grid_lower || upper > grid_upper)),
+                          "Incorrect outside-state flag");
+                    const auto& axis = view.axes[0];
+                    check(axis.count <= 2, "Invalid interval count");
+                    if (axis.count == 2) {
+                        check(axis.intervals[0].last + 1 < axis.intervals[1].first,
+                              "Wrapped intervals overlap or are adjacent");
+                    }
+
+                    // Integer inequalities in quarter units avoid a rounded boundary oracle.
+                    for (int cell = 0; cell < divisions; ++cell) {
+                        bool touches = false;
+                        for (int turn = periodic ? -2 : 0; turn <= (periodic ? 2 : 0); ++turn) {
+                            const int first = grid_lower * divisions + (cell + turn * divisions) * width;
+                            touches |= lower * divisions <= first + width && upper * divisions >= first;
+                        }
+                        check(contains(axis, static_cast<CellIndex>(cell)) == touches,
+                              "Mapped cell range differs from the exact small-grid oracle");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void check_extreme_box_mapping() {
+    constexpr Real normal = std::numeric_limits<Real>::min();
+    constexpr std::array<Real, 1> point{3 * (normal / 4)};
+    const auto grid = value(UniformGrid::create(std::array{GridAxis{0, normal, 4, false}}));
+    const BoxSuccessorMapper mapper(grid);
+    std::array<AxisSuccessors, 1> axes;
+    const auto mapped = value(mapper.map({point, point}, axes));
+    check(!mapped.includes_outside && contains(axes[0], 2) && contains(axes[0], 3),
+          "Subnormal point lost an exact cell intersection");
+
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    const auto old = _mm_getcsr();
+    _mm_setcsr(old | (1u << 15));
+    const auto unsupported = mapper.map({point, point}, axes);
+    _mm_setcsr(old);
+    check(!unsupported && unsupported.error().code == ErrorCode::numerical_failure,
+          "Flush-to-zero was accepted by the certified mapper");
+#endif
+
+    constexpr Real tiny = std::numeric_limits<Real>::denorm_min();
+    const auto narrow = value(UniformGrid::create(std::array{GridAxis{0, tiny, 4, false}}));
+    const std::array<Real, 1> endpoint{tiny};
+    const auto edge = value(BoxSuccessorMapper(narrow).map({endpoint, endpoint}, axes));
+    check(!edge.includes_outside && contains(axes[0], 3),
+          "A tiny width lost the last cell at the upper endpoint");
+}
+
+struct AffineModel {
+    struct Workspace {};
+    bool decreasing = false;
+    bool malformed = false;
+
+    std::size_t state_dimension() const noexcept { return 2; }
+    std::size_t command_dimension() const noexcept { return 1; }
+    std::size_t disturbance_dimension() const noexcept { return 1; }
+    Result<Workspace> make_workspace() const { return Result<Workspace>::success({}); }
+
+    Result<void> evaluate_enclosed(
+        ConstVectorView state, ConstVectorView command, ConstVectorView disturbance,
+        MutableBoxView output, Workspace&) const
+    {
+        // All operands in these fixtures are small dyadic numbers.
+        const Real first = state[0] + (decreasing ? -2 : 2) * state[1]
+            + command[0] + 3 * disturbance[0];
+        output.lower[0] = output.upper[0] = first;
+        output.lower[1] = output.upper[1] = state[1] - command[0];
+        if (malformed && state[0] < 0) {
+            output.upper[0] = std::numeric_limits<Real>::infinity();
+        }
+        return Result<void>::success();
+    }
+
+    Result<void> bound(
+        BoxView, ConstVectorView, BoxView, MutableDerivativeBoundsView output, Workspace&) const
+    {
+        output.state[0] = 1;
+        output.state[1] = 2;
+        output.state[2] = 0;
+        output.state[3] = 1;
+        output.disturbance[0] = 3;
+        output.disturbance[1] = 0;
+        return Result<void>::success();
+    }
+};
+
+static_assert(SuccessorProvider<BoxSuccessorCursor<MonotoneEnclosure<AffineModel>>>);
+
+void check_affine_enclosures() {
+    const std::array<Real, 2> state_lower{-1, 2}, state_upper{2, 6};
+    const std::array<Real, 1> command{0.5}, disturbance_lower{-1}, disturbance_upper{3};
+    const BoxView state{state_lower, state_upper}, disturbance{disturbance_lower, disturbance_upper};
+    std::array<Real, 2> lower{}, upper{};
+    const MutableBoxView output{lower, upper};
+
+    const AffineModel increasing;
+    const MonotoneEnclosure monotone(increasing, AssumeComponentwiseMonotone{});
+    auto monotone_workspace = value(monotone.make_workspace());
+    value(monotone.enclose(state, command, disturbance, output, monotone_workspace));
+    check(lower == std::array<Real, 2>{0.5, 1.5}
+              && upper == std::array<Real, 2>{23.5, 5.5},
+          "Monotone affine extrema are incorrect");
+
+    const AffineModel malformed{false, true};
+    const MonotoneEnclosure invalid(malformed, AssumeComponentwiseMonotone{});
+    auto invalid_workspace = value(invalid.make_workspace());
+    const auto invalid_result = invalid.enclose(state, command, disturbance, output, invalid_workspace);
+    check(!invalid_result && invalid_result.error().code == ErrorCode::numerical_failure,
+          "Malformed unused corner endpoint was accepted");
+
+    const AffineModel mixed{true};
+    const auto bounded = value(BoundedDerivativeEnclosure<AffineModel, AffineModel>::create(mixed, mixed));
+    auto bounded_workspace = value(bounded.make_workspace());
+    value(bounded.enclose(state, command, disturbance, output, bounded_workspace));
+    check(lower[0] <= -15.5 && upper[0] >= 7.5 && lower[1] <= 1.5 && upper[1] >= 5.5,
+          "Bounded derivative enclosure missed an exact affine extremum");
+}
+
+struct ConstantModel {
+    struct Workspace {};
+    std::size_t state_dimension() const noexcept { return 1; }
+    std::size_t command_dimension() const noexcept { return 0; }
+    std::size_t disturbance_dimension() const noexcept { return 0; }
+    Result<Workspace> make_workspace() const { return Result<Workspace>::success({}); }
+
+    Result<void> evaluate_enclosed(
+        ConstVectorView, ConstVectorView, ConstVectorView, MutableBoxView output, Workspace&) const
+    {
+        output.lower[0] = output.upper[0] = std::numeric_limits<Real>::max();
+        return Result<void>::success();
+    }
+
+    Result<void> bound(
+        BoxView, ConstVectorView, BoxView, MutableDerivativeBoundsView output, Workspace&) const
+    {
+        output.state[0] = 0;
+        return Result<void>::success();
+    }
+};
+
+void check_zero_contributions() {
+    constexpr Real maximum = std::numeric_limits<Real>::max();
+    const ConstantModel model;
+    const auto bounded = value(
+        BoundedDerivativeEnclosure<ConstantModel, ConstantModel>::create(model, model));
+    auto workspace = value(bounded.make_workspace());
+    const std::array<Real, 1> lo{-maximum}, hi{maximum};
+    std::array<Real, 1> lower{}, upper{};
+    value(bounded.enclose({lo, hi}, {}, {}, {lower, upper}, workspace));
+    check(lower[0] == maximum && upper[0] == maximum,
+          "A zero derivative contributed a fictitious radius");
+    value(bounded.enclose({hi, hi}, {}, {}, {lower, upper}, workspace));
+    check(lower[0] == maximum && upper[0] == maximum,
+          "A singleton received a fictitious radius");
+}
+
+} // namespace
+
+int main() {
+    try {
+        check_affine_enclosures();
+        check_zero_contributions();
+        check_box_mapper();
+        check_extreme_box_mapping();
+        std::cout << "Certified enclosure and successor mapping checks passed\n";
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+}

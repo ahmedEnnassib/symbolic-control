@@ -88,6 +88,9 @@ public:
         // Active interval within each axis: zero or one.
         std::vector<std::uint8_t> interval_indices_;
 
+        std::vector<std::uint64_t> strides_;
+        StateId next_state_{0};
+
         bool query_valid_ = false;
         bool outside_pending_ = false;
         bool ordinary_pending_ = false;
@@ -147,6 +150,7 @@ public:
      * Creates the nested transition workspace and allocates:
      * - One AxisSuccessors entry per dimension.
      * - One CellIndex per dimension.
+     * - One mixed-radix stride per dimension.
      * - One interval-selection index per dimension.
      *
      * @return Compatible workspace or an Error.
@@ -218,7 +222,7 @@ public:
      *
      * If outside_state is pending, yield it first.
      *
-     * Otherwise, encode the current ordinary coordinates and advance
+     * Otherwise, yield the current ordinary identifier and advance
      * the cursor with the first coordinate varying fastest:
      * - Advance within the current interval.
      * - Then advance to the next interval on that axis, if present.
@@ -250,3 +254,5 @@ private:
 };
 
 } // namespace symbolic
+
+#include <symbolic/transitions/box_successor_cursor.tpp>
