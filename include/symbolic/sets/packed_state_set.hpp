@@ -16,6 +16,10 @@
 
 namespace symbolic {
 
+namespace detail {
+struct PackedStateSetWordWriter;
+}
+
 /**
  * @brief Exact state set backed by contiguous 64-bit words.
  *
@@ -217,6 +221,8 @@ public:
     }
 
 private:
+    friend struct detail::PackedStateSetWordWriter;
+
     /** @brief Immutable metadata whose identity defines compatibility. */
     struct Universe {
         std::uint64_t ordinary_state_count;

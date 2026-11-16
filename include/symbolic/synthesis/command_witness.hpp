@@ -25,6 +25,27 @@ namespace symbolic {
  */
 using CommandWitness = std::optional<CommandId>;
 
+namespace detail {
+
+// Internal adapter for callbacks that never observe predecessor output.
+// The callback still runs synchronously when its witness is found.
+template<class Callback>
+struct WitnessWithoutOutputAccess {
+    Callback callback;
+
+    Result<void> operator()(StateId state, CommandId command) const {
+        return callback(state, command);
+    }
+};
+
+template<class Callback>
+inline constexpr bool witness_ignores_output = false;
+
+template<class Callback>
+inline constexpr bool witness_ignores_output<WitnessWithoutOutputAccess<Callback>> = true;
+
+} // namespace detail
+
 /**
  * @brief Requirements for finding a command leading entirely into a set.
  *

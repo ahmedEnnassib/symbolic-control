@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <symbolic/synthesis/explicit_predecessor.hpp>
@@ -14,6 +15,21 @@
 #include <symbolic/core/result.hpp>
 
 namespace symbolic {
+
+namespace detail {
+
+struct PackedStateSetWordWriter {
+    // The caller validates the index and constructs bits from valid states.
+    static void write(
+        PackedStateSet& set,
+        std::size_t index,
+        PackedStateSet::Word bits) noexcept
+    {
+        set.words_[index] = bits;
+    }
+};
+
+} // namespace detail
 
 template<SuccessorProvider Transitions>
 ExplicitPredecessor<Transitions>::Workspace::Workspace(
@@ -77,7 +93,8 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
     const Set& target,
     Workspace& workspace) const
 {
-    if (state.value > ordinary_state_count()) {
+    const auto state_count = ordinary_state_count();
+    if (state.value > state_count) {
         return Result<CommandWitness>::failure(Error{
             ErrorCode::invalid_identifier,
             "ExplicitPredecessor::find",
@@ -101,6 +118,18 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
         });
     }
 
+    return find_validated(
+        state, target.words(), state_count, command_count(), workspace);
+}
+
+template<SuccessorProvider Transitions>
+Result<CommandWitness> ExplicitPredecessor<Transitions>::find_validated(
+    StateId state,
+    std::span<const Set::Word> target_words,
+    std::uint64_t state_count,
+    std::uint64_t count,
+    Workspace& workspace) const
+{
     const auto failure = [state](Error error, CommandId command) {
         error.message += " [ExplicitPredecessor::find: state "
             + std::to_string(state.value)
@@ -110,8 +139,6 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
 
         return Result<CommandWitness>::failure(std::move(error));
     };
-
-    const auto count = command_count();
 
     // create() establishes a positive count.
     // Break before incrementing the final command to avoid overflow.
@@ -144,7 +171,7 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
 
             const StateId successor = *next.value();
 
-            if (successor.value > ordinary_state_count()) {
+            if (successor.value > state_count) {
                 return failure(Error{
                     ErrorCode::internal_invariant_violation,
                     "ExplicitPredecessor::find",
@@ -155,15 +182,9 @@ Result<CommandWitness> ExplicitPredecessor<Transitions>::find(
 
             saw_successor = true;
 
-            auto contained = target.contains(successor);
-
-            if (!contained) {
-                return failure(
-                    std::move(contained).error(),
-                    command);
-            }
-
-            if (!contained.value()) {
+            const auto index = static_cast<std::size_t>(successor.value / 64u);
+            const auto mask = Set::Word{1} << (successor.value % 64u);
+            if ((target_words[index] & mask) == 0) {
                 all_in_target = false;
                 break;
             }
@@ -193,7 +214,9 @@ Result<void> ExplicitPredecessor<Transitions>::compute(
 {
     return compute_with_witnesses(
         target, candidates, output, workspace,
-        [](StateId, CommandId) { return Result<void>::success(); });
+        detail::WitnessWithoutOutputAccess{
+            [](StateId, CommandId) { return Result<void>::success(); }
+        });
 }
 
 template<SuccessorProvider Transitions>
@@ -245,15 +268,22 @@ Result<void> ExplicitPredecessor<Transitions>::compute_with_witnesses(
         return Result<void>::failure(std::move(error));
     };
 
-    // Validation failures above leave output unchanged.
-    output.clear();
+    const auto state_count = ordinary_state_count();
+    const auto count = command_count();
+    const auto target_words = target.words();
+    const auto candidate_words = candidates.words();
 
-    const auto words = candidates.words();
+    constexpr bool batch_output =
+        detail::witness_ignores_output<std::remove_cvref_t<OnWitness>>;
+    if constexpr (!batch_output) {
+        output.clear();
+    }
 
     for (std::size_t word_index = 0;
-         word_index < words.size();
+         word_index < candidate_words.size();
          ++word_index) {
-        auto remaining = words[word_index];
+        auto remaining = candidate_words[word_index];
+        Set::Word accepted = 0;
 
         while (remaining != 0) {
             const auto bit = static_cast<std::uint64_t>(
@@ -263,17 +293,17 @@ Result<void> ExplicitPredecessor<Transitions>::compute_with_witnesses(
                 static_cast<std::uint64_t>(word_index) * 64u + bit
             };
 
-            auto witness = find(state, target, workspace);
+            auto witness = find_validated(
+                state, target_words, state_count, count, workspace);
 
             if (!witness) {
                 return failure(std::move(witness).error(), state);
             }
 
             if (const auto& command = witness.value(); command) {
-                auto inserted = output.set(state);
-
-                if (!inserted) {
-                    return failure(std::move(inserted).error(), state);
+                accepted |= Set::Word{1} << bit;
+                if constexpr (!batch_output) {
+                    detail::PackedStateSetWordWriter::write(output, word_index, accepted);
                 }
 
                 auto reported = on_witness(state, *command);
@@ -284,6 +314,10 @@ Result<void> ExplicitPredecessor<Transitions>::compute_with_witnesses(
 
             // Remove the lowest remaining set bit.
             remaining &= remaining - Set::Word{1};
+        }
+        if constexpr (batch_output) {
+            // Also overwrite zero candidate words to clear stale output bits.
+            detail::PackedStateSetWordWriter::write(output, word_index, accepted);
         }
     }
 

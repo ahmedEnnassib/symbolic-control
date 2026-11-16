@@ -19,3 +19,4 @@
 *.xdv
 /.vscode/
 /build/
+*.patch

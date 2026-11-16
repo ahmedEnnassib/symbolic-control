@@ -8,6 +8,7 @@
 #include <concepts>
 #include <cstdint>
 #include <functional>
+#include <span>
 
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
@@ -175,7 +176,7 @@ public:
      * - ErrorCode::internal_invariant_violation if the provider yields
      *   an out-of-range successor.
      *
-     * Encountered transition and membership-query errors are propagated,
+     * Encountered transition errors are propagated,
      * never converted into an empty witness.
      *
      * @note State zero is a valid query and follows absorbing semantics.
@@ -205,18 +206,17 @@ public:
      * - Workspace is compatible.
      *
      * Then:
-     * - Clear output.
      * - Traverse candidate set bits, skipping zero words.
      * - Find a command witness for each candidate.
-     * - Insert the candidate exactly when a witness exists.
+     * - Replace each output word with the candidates that have a witness.
      *
      * target and candidates may be the same object.
      * Candidate membership restricts source states only.
      *
      * Failure behavior:
      * - Validation failure leaves output unchanged.
-     * - Later failure may leave partial output, which must not be
-     *   consumed as a completed predecessor result.
+     * - On later failure, output membership is unspecified. The output
+     *   remains usable in the same universe.
      * - Encountered errors are propagated with relevant context.
      *
      * Reports ErrorCode::invalid_argument for prohibited output aliasing
@@ -246,6 +246,10 @@ public:
      * Callback errors are propagated. On failure, output and any effects
      * of callbacks already invoked may be partial.
      *
+     * The accepted state is visible in output when the callback runs.
+     * Internal callbacks that only consume the witness can opt into
+     * publishing output one word at a time.
+     *
      * @pre The callback does not modify target, candidates, output, or
      *      workspace.
      */
@@ -264,6 +268,14 @@ public:
         OnWitness&& on_witness) const;
 
 private:
+    [[nodiscard]]
+    Result<CommandWitness> find_validated(
+        StateId state,
+        std::span<const Set::Word> target_words,
+        std::uint64_t state_count,
+        std::uint64_t command_count,
+        Workspace& workspace) const;
+
     ExplicitPredecessor(
         const Transitions& transitions,
         const Set& universe_reference) noexcept

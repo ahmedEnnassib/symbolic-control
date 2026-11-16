@@ -9,6 +9,7 @@
 #include <symbolic/core/error.hpp>
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
+#include <symbolic/sets/detail/visit_ordinary_members.hpp>
 
 namespace symbolic {
 
@@ -121,14 +122,6 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
 {
     using Policy = typename Builder::Policy;
 
-    const auto failure = [](ErrorCode code, std::string message) {
-        return Result<Policy>::failure(Error{
-            code,
-            "synthesize_reachability_controller",
-            std::move(message)
-        });
-    };
-
     const auto propagate = [](Error error, std::string context) {
         error.message +=
             " [synthesize_reachability_controller: " + context + "]";
@@ -140,7 +133,6 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
     if (!validated) {
         return Result<Policy>::failure(std::move(validated).error());
     }
-    const auto state_count = provider.ordinary_state_count();
     const auto command_count = provider.command_count();
 
     auto current_result = provider.make_empty_set();
@@ -244,10 +236,11 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
         return recorded;
     };
 
+    const auto on_witness = detail::WitnessWithoutOutputAccess{record_witness};
     constexpr bool emits_witnesses = requires {
         {
             provider.compute_with_witnesses(
-                current, candidates, layer, workspace, record_witness)
+                current, candidates, layer, workspace, on_witness)
         } -> std::same_as<Result<void>>;
     };
 
@@ -273,7 +266,7 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
         auto computed = [&] {
             if constexpr (emits_witnesses) {
                 return provider.compute_with_witnesses(
-                    current, candidates, layer, workspace, record_witness);
+                    current, candidates, layer, workspace, on_witness);
             } else {
                 return provider.compute(current, candidates, layer, workspace);
             }
@@ -298,43 +291,31 @@ Result<typename Builder::Policy> synthesize_reachability_controller(
         }
 
         if constexpr (!emits_witnesses) {
-            // Providers with only compute() and find() use two passes.
-            std::uint64_t id = 0;
-            while (id < state_count) {
-                ++id;
-                const StateId state{id};
-
-                auto discovered = layer.contains(state);
-                if (!discovered) {
-                    return propagate(
-                        std::move(discovered).error(),
-                        "checking layer membership at state "
-                            + std::to_string(id));
-                }
-                if (!discovered.value()) {
-                    continue;
-                }
-
+            const auto record_state = [&](StateId state) -> Result<void> {
                 auto witness = provider.find(state, current, workspace);
                 if (!witness) {
-                    return propagate(
-                        std::move(witness).error(),
-                        "finding a progress command at state "
-                            + std::to_string(id));
+                    witness.error().message +=
+                        " [finding a progress command at state "
+                        + std::to_string(state.value) + "]";
+                    return Result<void>::failure(std::move(witness).error());
                 }
-
-
                 if (!witness.value().has_value()) {
-                    return failure(
+                    return Result<void>::failure(Error{
                         ErrorCode::internal_invariant_violation,
-                        "Newly winning state " + std::to_string(id)
-                            + " has no command leading into the previous winning domain.");
+                        "synthesize_reachability_controller",
+                        "Newly winning state " + std::to_string(state.value)
+                            + " has no command leading into the previous winning domain."
+                    });
                 }
 
-                auto recorded = record_witness(state, *witness.value());
-                if (!recorded) {
-                    return Result<Policy>::failure(std::move(recorded).error());
-                }
+                return record_witness(state, *witness.value());
+            };
+
+            auto extracted = detail::visit_ordinary_members(layer, record_state);
+            if (!extracted) {
+                return propagate(
+                    std::move(extracted).error(),
+                    "extracting reachability commands");
             }
         }
 

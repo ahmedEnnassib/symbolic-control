@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -122,6 +123,69 @@ void check_same_policy(const DensePolicy& expected, const DensePolicy& actual) {
     }
 }
 
+struct IdentityTransitions {
+    using Workspace = std::optional<StateId>;
+
+    std::uint64_t ordinary_state_count() const noexcept { return 194; }
+    std::uint64_t command_count() const noexcept { return 1; }
+
+    Result<Workspace> make_workspace() const {
+        return Result<Workspace>::success(std::nullopt);
+    }
+
+    Result<void> start(StateId state, CommandId command, Workspace& workspace) const {
+        check(state.value <= ordinary_state_count() && command == CommandId{1},
+              "Packed predecessor queried an invalid identifier");
+        workspace = state;
+        return Result<void>::success();
+    }
+
+    Result<std::optional<StateId>> next(Workspace& workspace) const {
+        return Result<std::optional<StateId>>::success(
+            std::exchange(workspace, std::nullopt));
+    }
+};
+
+void packed_predecessor_checks() {
+    const IdentityTransitions transitions;
+    const auto universe = value(PackedStateSet::create(transitions.ordinary_state_count()));
+    const auto make_members = [&universe](std::initializer_list<std::uint64_t> states) {
+        auto set = value(universe.make_empty());
+        for (const auto state : states) {
+            value(set.set(StateId{state}));
+        }
+        return set;
+    };
+
+    const auto target = make_members({0, 63, 64, 130, 194});
+    const auto candidates = make_members({0, 63, 64, 65, 192, 194});
+    const auto expected = make_members({0, 63, 64, 194});
+    auto output = value(universe.make_empty());
+    output.fill();
+
+    const auto predecessor = value(ExplicitPredecessor<IdentityTransitions>::create(
+        std::cref(transitions), std::cref(universe)));
+    auto workspace = value(predecessor.make_workspace());
+    value(predecessor.compute(target, candidates, output, workspace));
+    check(value(output.equals(expected)),
+          "Packed batched output retained stale bits or lost a word boundary");
+
+    auto prefix = value(universe.make_empty());
+    constexpr std::array accepted{StateId{0}, StateId{63}, StateId{64}, StateId{194}};
+    std::size_t reported = 0;
+    output.fill();
+    value(predecessor.compute_with_witnesses(
+        target, candidates, output, workspace, [&](StateId state, CommandId command) {
+            check(state == accepted.at(reported++) && command == CommandId{1},
+                  "Unexpected packed predecessor witness");
+            value(prefix.set(state));
+            check(value(output.equals(prefix)), "Callback did not see incremental output");
+            return Result<void>::success();
+        }));
+    check(reported == accepted.size() && value(output.equals(expected)),
+          "Packed witness traversal omitted an accepted state");
+}
+
 void reachability_checks() {
     const auto universe = value(PackedStateSet::create(6));
     const auto admissible = make_set(universe, bit(1) | bit(2) | bit(3) | bit(4) | bit(6));
@@ -184,6 +248,32 @@ public:
     using Provider::make_workspace;
     using Provider::ordinary_state_count;
 };
+
+void reachability_witness_checks() {
+    const auto universe = value(PackedStateSet::create(2));
+    const auto admissible = make_set(universe, bit(1) | bit(2));
+    const auto target = make_set(universe, bit(1));
+    Graph<2> graph;
+    graph.transitions[2] = {bit(0), bit(1)};
+
+    const auto predecessor = bind(graph, admissible);
+    const auto witnessed = value(synthesize_reachability_controller(
+        predecessor, target, admissible, builder(admissible)));
+    check(graph.starts[1] == std::array<std::size_t, 2>{0, 0},
+          "On-demand reachability queried a terminal state");
+    check(graph.starts[2] == std::array<std::size_t, 2>{1, 1},
+          "On-demand reachability repeated the witness search");
+    check(std::get<ApplyCommand>(value(witnessed.query(StateId{2}))).command == CommandId{2},
+          "On-demand reachability recorded the wrong command");
+
+    graph.starts = {};
+    const WithoutWitnesses plain(predecessor);
+    const auto fallback = value(synthesize_reachability_controller(
+        plain, target, admissible, builder(admissible)));
+    check(graph.starts[2] == std::array<std::size_t, 2>{2, 2},
+          "Fallback did not exercise both witness passes");
+    check_same_policy(witnessed, fallback);
+}
 
 void safety_checks() {
     const auto universe = value(PackedStateSet::create(4));
@@ -265,7 +355,9 @@ void exhaustive_checks() {
 
 int main() {
     try {
+        packed_predecessor_checks();
         reachability_checks();
+        reachability_witness_checks();
         safety_checks();
         exhaustive_checks();
         std::cout << "Reverse worklist and safety witness checks passed"

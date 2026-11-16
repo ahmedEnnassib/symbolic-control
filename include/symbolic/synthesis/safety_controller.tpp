@@ -11,6 +11,7 @@
 #include <symbolic/core/error.hpp>
 #include <symbolic/core/ids.hpp>
 #include <symbolic/core/result.hpp>
+#include <symbolic/sets/detail/visit_ordinary_members.hpp>
 #include <symbolic/synthesis/safety.hpp>
 
 namespace symbolic {
@@ -121,14 +122,6 @@ Result<typename Builder::Policy> synthesize_safety_controller(
     using Set = typename Provider::Set;
     using Workspace = typename Provider::Workspace;
 
-    const auto failure = [](ErrorCode code, std::string message) {
-        return Result<Policy>::failure(Error{
-            code,
-            "synthesize_safety_controller",
-            std::move(message)
-        });
-    };
-
     const auto propagate = [](Error error, std::string context) {
         error.message +=
             " [synthesize_safety_controller: " + context + "]";
@@ -140,7 +133,6 @@ Result<typename Builder::Policy> synthesize_safety_controller(
     if (!validated) {
         return Result<Policy>::failure(std::move(validated).error());
     }
-    const auto state_count = provider.ordinary_state_count();
     const auto command_count = provider.command_count();
 
     const auto record_witness = [&builder, command_count](
@@ -166,7 +158,7 @@ Result<typename Builder::Policy> synthesize_safety_controller(
     };
 
     std::vector<std::pair<StateId, CommandId>> witnesses;
-    const auto on_witness = [&witnesses](StateId state, CommandId command) {
+    const auto collect_witness = [&witnesses](StateId state, CommandId command) {
         try {
             witnesses.emplace_back(state, command);
         } catch (const std::bad_alloc&) {
@@ -179,6 +171,7 @@ Result<typename Builder::Policy> synthesize_safety_controller(
         return Result<void>::success();
     };
 
+    const auto on_witness = detail::WitnessWithoutOutputAccess{collect_witness};
     constexpr bool emits_witnesses = requires(
         const Set& current, Set& next, Workspace& workspace)
     {
@@ -238,47 +231,31 @@ Result<typename Builder::Policy> synthesize_safety_controller(
 
         auto workspace = std::move(workspace_result).value();
 
-        // Increment only while below the final identifier.
-        // This avoids calculating state_count + 1.
-        std::uint64_t id = 0;
-
-        while (id < state_count) {
-            ++id;
-
-            const StateId state{id};
-            auto winning = domain.contains(state);
-
-            if (!winning) {
-                return propagate(
-                    std::move(winning).error(),
-                    "checking winning membership at state "
-                        + std::to_string(id));
-            }
-
-            if (!winning.value()) {
-                continue;
-            }
-
+        const auto record_state = [&](StateId state) -> Result<void> {
             auto witness = provider.find(state, domain, workspace);
-
             if (!witness) {
-                return propagate(
-                    std::move(witness).error(),
-                    "finding a safety command at state "
-                        + std::to_string(id));
+                witness.error().message +=
+                    " [finding a safety command at state "
+                    + std::to_string(state.value) + "]";
+                return Result<void>::failure(std::move(witness).error());
             }
-
             if (!witness.value().has_value()) {
-                return failure(
+                return Result<void>::failure(Error{
                     ErrorCode::internal_invariant_violation,
-                    "Winning state " + std::to_string(id)
-                        + " has no command preserving the completed winning domain.");
+                    "synthesize_safety_controller",
+                    "Winning state " + std::to_string(state.value)
+                        + " has no command preserving the completed winning domain."
+                });
             }
 
-            auto recorded = record_witness(state, *witness.value());
-            if (!recorded) {
-                return Result<Policy>::failure(std::move(recorded).error());
-            }
+            return record_witness(state, *witness.value());
+        };
+
+        auto extracted = detail::visit_ordinary_members(domain, record_state);
+        if (!extracted) {
+            return propagate(
+                std::move(extracted).error(),
+                "extracting safety commands");
         }
     }
 
